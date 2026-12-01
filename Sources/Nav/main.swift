@@ -25,12 +25,16 @@ app.setActivationPolicy(.accessory)
 let dock = DockController()
 let windows = WindowsController()
 let claudeBoard = ClaudeBoardController()
+let composer = Composer()
+composer.observeFrontmostApp()
+EditMenu.install()
 
 func toggleDock() { windows.hide(); claudeBoard.hide(); dock.toggle() }
 func toggleWindows() { dock.hide(); claudeBoard.hide(); windows.toggle() }
 func toggleClaudeBoard() { dock.hide(); windows.hide(); claudeBoard.toggle() }
+func toggleComposer() { dock.hide(); windows.hide(); claudeBoard.hide(); composer.toggleFromShortcut() }
 
-let menuBar = MenuBar(windows: toggleWindows, dock: toggleDock, claude: toggleClaudeBoard)
+let menuBar = MenuBar(windows: toggleWindows, dock: toggleDock, claude: toggleClaudeBoard, composer: toggleComposer)
 let systemStatsItem = SystemStatsItem()
 Updater.shared.startChecking()
 
@@ -53,6 +57,7 @@ NavFeature.run = { feature in
     case .windows: toggleWindows()
     case .dock: toggleDock()
     case .claude: toggleClaudeBoard()
+    case .composer: toggleComposer()
     case .settings: SettingsWindowController.shared.show()
     }
 }
@@ -62,6 +67,7 @@ func run(_ action: NavAction) {
     case .dock: toggleDock()
     case .windows: windowsShortcut()
     case .claude: toggleClaudeBoard()
+    case .composer: toggleComposer()
     case .switchTopTwo: AppUsage.switchTopTwo()
     case .key1, .key2, .key3, .key4:
         // While the windows view is open, ⌥1… keep opening Chrome profiles there.

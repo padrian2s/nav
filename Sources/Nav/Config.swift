@@ -45,6 +45,8 @@ struct Config: Codable {
     var passShortcutsToRemoteApps = true
     /// Bundle ids that count as remote desktop / VM apps (added to the built-in list).
     var remoteApps: [String] = []
+    /// Prompt composer over iTerm2 (AI rewriting of prompts for Claude Code).
+    var composer = ComposerConfig()
 
     static let builtInRemoteApps: Set<String> = [
         "com.apple.ScreenSharing",                  // Screen Sharing
@@ -69,6 +71,33 @@ struct Config: Codable {
     func isRemoteApp(_ bundleID: String?) -> Bool {
         guard let bundleID else { return false }
         return Config.builtInRemoteApps.contains(bundleID) || remoteApps.contains(bundleID)
+    }
+
+    struct ComposerConfig: Codable, Equatable {
+        /// DeepSeek (or any OpenAI-compatible) API key; "" falls back to $DEEPSEEK_API_KEY.
+        var apiKey = ""
+        var model = "deepseek-chat"
+        /// "" = https://api.deepseek.com; any OpenAI-compatible base URL works.
+        var baseURL = ""
+        /// Language the rewritten prompt is written in.
+        var outputLanguage = "English"
+        /// "" = the built-in rewrite instructions.
+        var systemPrompt = ""
+        /// Key inside the composer that rewrites the text with AI.
+        var enhanceShortcut = "cmd+i"
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let d = ComposerConfig()
+            apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? d.apiKey
+            model = try c.decodeIfPresent(String.self, forKey: .model) ?? d.model
+            baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? d.baseURL
+            outputLanguage = try c.decodeIfPresent(String.self, forKey: .outputLanguage) ?? d.outputLanguage
+            systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? d.systemPrompt
+            enhanceShortcut = try c.decodeIfPresent(String.self, forKey: .enhanceShortcut) ?? d.enhanceShortcut
+        }
     }
 
     struct AppStripConfig: Codable, Equatable {
@@ -180,6 +209,7 @@ struct Config: Codable {
         pinnedApps = try c.decodeIfPresent([String].self, forKey: .pinnedApps) ?? Config().pinnedApps
         passShortcutsToRemoteApps = try c.decodeIfPresent(Bool.self, forKey: .passShortcutsToRemoteApps) ?? true
         remoteApps = try c.decodeIfPresent([String].self, forKey: .remoteApps) ?? []
+        composer = try c.decodeIfPresent(ComposerConfig.self, forKey: .composer) ?? ComposerConfig()
     }
 
     static let url = FileManager.default.homeDirectoryForCurrentUser

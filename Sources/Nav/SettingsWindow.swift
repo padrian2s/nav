@@ -628,7 +628,7 @@ struct SettingsView: View {
     private var shortcutsPane: some View {
         VStack(alignment: .leading, spacing: 22) {
             card {
-                ForEach(Array([NavAction.windows, .dock, .claude, .switchTopTwo].enumerated()), id: \.offset) { i, action in
+                ForEach(Array([NavAction.windows, .dock, .claude, .composer, .switchTopTwo].enumerated()), id: \.offset) { i, action in
                     if i > 0 { separator }
                     row(vertical: 11) { Text(action.title).font(.system(size: 13.5)) } trailing: {
                         HStack(spacing: 6) {

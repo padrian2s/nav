@@ -4,10 +4,11 @@ import AppKit
 /// The menu is rebuilt on every open so it shows the current ⌘Tab choice.
 final class MenuBar: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let actions: (windows: () -> Void, dock: () -> Void, claude: () -> Void)
+    private let actions: (windows: () -> Void, dock: () -> Void, claude: () -> Void, composer: () -> Void)
 
-    init(windows: @escaping () -> Void, dock: @escaping () -> Void, claude: @escaping () -> Void) {
-        actions = (windows, dock, claude)
+    init(windows: @escaping () -> Void, dock: @escaping () -> Void, claude: @escaping () -> Void,
+         composer: @escaping () -> Void) {
+        actions = (windows, dock, claude, composer)
         super.init()
         let image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: "Nav")
         image?.isTemplate = true
@@ -32,6 +33,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(item("Windows", windowsKey, later(actions.windows)))
         menu.addItem(item("Dock", config.shortcut(.dock), later(actions.dock)))
         menu.addItem(item("Claude Sessions", config.shortcut(.claude), later(actions.claude)))
+        menu.addItem(item("Prompt Composer", config.shortcut(.composer), later(actions.composer)))
         let cycle = AppUsage.optionTabCycle()
         if cycle.count >= 2 {
             let names = cycle.prefix(4).map(AppUsage.name(of:)).joined(separator: cycle.count == 2 ? " ⇄ " : " → ")

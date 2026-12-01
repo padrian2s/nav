@@ -83,7 +83,7 @@ struct Shortcut: Equatable {
 /// Everything with a global shortcut. Each can be remapped or turned off in Settings
 /// (`shortcuts` in config.json, by `rawValue`).
 enum NavAction: String, CaseIterable {
-    case dock, windows, claude, switchTopTwo, key1, key2, key3, key4
+    case dock, windows, claude, composer, switchTopTwo, key1, key2, key3, key4
 
     static let appKeys: [NavAction] = [.key1, .key2, .key3, .key4]
 
@@ -92,6 +92,7 @@ enum NavAction: String, CaseIterable {
         case .dock: "Dock"
         case .windows: "Windows view"
         case .claude: "Claude Sessions"
+        case .composer: "Prompt Composer"
         case .switchTopTwo: "Cycle through apps"
         case .key1, .key2, .key3, .key4: "App key \(appIndex! + 1)"
         }
@@ -102,6 +103,7 @@ enum NavAction: String, CaseIterable {
         case .dock: "cmd+e"
         case .windows: "cmd+shift+e"
         case .claude: "cmd+opt+e"
+        case .composer: "cmd+shift+space"
         case .switchTopTwo: "opt+tab"
         case .key1, .key2, .key3, .key4: "opt+\(appIndex! + 1)"
         }
@@ -119,7 +121,7 @@ extension Config {
 
 /// Nav's own features, which the app keys can open too ("nav:claude" in `appKeys`).
 enum NavFeature: String, CaseIterable {
-    case windows, dock, claude, settings
+    case windows, dock, claude, composer, settings
 
     private static let prefix = "nav:"
     var id: String { Self.prefix + rawValue }
@@ -134,6 +136,7 @@ enum NavFeature: String, CaseIterable {
         case .windows: "Windows view"
         case .dock: "Dock"
         case .claude: "Claude Sessions"
+        case .composer: "Prompt Composer"
         case .settings: "Nav Settings"
         }
     }
@@ -143,6 +146,7 @@ enum NavFeature: String, CaseIterable {
         case .windows: "rectangle.3.group"
         case .dock: "dock.rectangle"
         case .claude: "sparkles"
+        case .composer: "text.cursor"
         case .settings: "gearshape"
         }
     }

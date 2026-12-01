@@ -7,6 +7,7 @@ A copy of the macOS Dock that pops up next to the cursor, plus a window switcher
 | **⌘E** | A Dock popup next to the cursor (your real Dock's pinned and recent apps, folders and Trash). Right-click an icon for the Dock menu. Clicking **Chrome** or **iTerm2** opens a list of their tabs above the icon (↑ ↓ / [ ], 1…9, Return, ⌘W). |
 | **⌘⇧E** | Previews of every open window, grouped by app. Chrome and iTerm2 windows appear as compact tab lists. Click one to bring that window or tab to the front. |
 | **⌥Tab** | From any app, switches between your two most-used apps (keys 1 and 2 in the window view; iTerm2 and Chrome to start). If the first one is in front, you go to the second; from anywhere else, to the first. In Settings → Shortcuts you can pick the apps and add more: ⌥Tab then cycles A → B → C … → back to A, and from any other app goes to A (`"optionTabApps"` in `config.json`). |
+| **⌘⇧Space** | Prompt Composer: a floating input panel over the front iTerm2 window that types into the active tab. **⌘I** rewrites your text with AI into a clear prompt for Claude Code (⌘Z brings yours back), **⌥↵** rewrites and sends. See [Prompt Composer](#prompt-composer). |
 | **⌥1…⌥4** | From any app, go straight to your most-used apps 1…4 (the same ones as keys 1…4 in the window view). A short card with the app's icon, name and key appears over its window, then fades out. While the window view is open, ⌥1… still open Chrome profiles. |
 
 To navigate: ← → / Tab, ↑ ↓ (in the window view), Return. In the window view, **1…4** (or **⌘1…⌘4**, so you can keep ⌘ held after ⌘Tab) go to the apps you switch to most: Nav learns them from what you pick (iTerm2 and Chrome to start) and shows the number on the app. The next keys up to **0** (then A–Z in Modern) jump straight to a window, and **[ ]** move the selection to the previous or next window. With the view open from ⌘Tab, **⌘Tab / ⌘⇧Tab** again jump to the next / previous app (to the active tab of its front window). **⌘W** closes the selected window or iTerm2 tab and **⌘Q** quits the app (**⌥⌘Q** force-quits it). The same actions are on the ✕ that appears on hover and in the right-click menu. Esc, the same shortcut again, or a click outside closes the popup.
@@ -36,6 +37,39 @@ Permissions (only the first time):
 - **Accessibility**: needed to bring a specific window to the front. Without it, Nav only activates the app.
 - **Automation → Google Chrome / iTerm2**: needed to list and switch to their tabs.
 
+## Prompt Composer
+
+**⌘⇧Space** (from any app; it brings iTerm2 forward) opens a panel over the front iTerm2 window. What you type goes to the active tab, so it works in every tab, window and split.
+
+| Key | What it does |
+|---|---|
+| **↵** | Send and press Enter |
+| **⇧↵** | New line |
+| **⌘I** | Rewrite the text with AI into a clear, expressive prompt for Claude Code, in place (**⌘Z** brings yours back). Also the ✦ Enhance button. |
+| **⌥↵** | Rewrite and send |
+| **⌘↵** | Send without pressing Enter |
+| **↑ ↓** | History (on the first / last line) |
+| **Esc** | Close |
+
+- The header shows where the text goes (`→ tab name · ~/path`), updated live as you switch tabs. Each tab keeps its own draft and history while Nav runs; switching tabs swaps them. A rewrite that finishes after you switched lands in its own tab's draft.
+- Same font, size and spacing as the active tab's iTerm2 profile, also updated live.
+- Resize it from any edge: its size and place over the iTerm2 window are remembered.
+- Multi-line text is sent as one bracketed paste, so Claude Code gets one prompt instead of submitting at the first line.
+- Needs **Automation → iTerm2** (asked the first time).
+
+Settings in `config.json` (the key stays on your Mac; `""` falls back to `$DEEPSEEK_API_KEY`):
+
+```json
+"composer": {
+  "apiKey": "sk-…",
+  "model": "deepseek-chat",
+  "baseURL": "",               // "" = https://api.deepseek.com; any OpenAI-compatible API works
+  "outputLanguage": "English",
+  "systemPrompt": "",          // "" = the built-in rewrite instructions
+  "enhanceShortcut": "cmd+i"
+}
+```
+
 ## Customize
 
 Settings has a sidebar with five panes (General, Windows view, Dock, Shortcuts, Popup border), follows the system Light / Dark look, and opens on the pane you used last.
@@ -51,7 +85,7 @@ Settings has a sidebar with five panes (General, Windows view, Dock, Shortcuts, 
 - **⌘Tab switcher**: Nav (the default) or macOS. With Nav, ⌘Tab / ⌘⇧Tab open the windows view and ⌘⇧E shows the macOS app switcher; with macOS it's the other way round. The **⌘⇥ Nav / macOS** pill in the windows view's footer switches it too.
 - **⌘E apps** (Settings → Windows view): the ⌘E dock's apps as a strip inside the windows view (⌘Tab); click one to open it. Choose Top / Bottom / Left / Right, the icon size, names under the icons, Dock-style magnification on hover (and how big the icon under the mouse gets), and which apps: switch any of the dock's off, or **Add app…** for others. In `config.json` it's `"appStrip"`.
 - **App shortcuts**: pick what each of ⌥1…⌥4 opens: "Most used", any running app, Other… for any app in /Applications, or one of Nav's own features (Windows view, Dock, Claude Sessions, Settings). A picked app stays on its key, and if it isn't running, the key opens it. Keys left on "Most used" follow the apps you switch to most. Keys 1…4 in the window view follow the same choice. In `config.json`: `"appKeys": ["com.googlecode.iterm2", "com.google.Chrome", "", ""]` (`""` = most used).
-- **Shortcuts**: every global shortcut can be remapped or turned off: Windows view (⌘⇧E), Dock (⌘E), Claude Sessions (⌥⌘E), cycling through apps (⌥Tab), and the four app keys (⌥1…⌥4). Click a shortcut in Settings and press the new keys. Esc cancels, ⌫ turns it off, ↺ puts back the default. If you give a shortcut that's already used by another action, that action loses it. In `config.json` it's `"shortcuts": {"dock": "ctrl+opt+d", "key1": ""}` (`""` = off). ⌘Tab is set separately (Nav / macOS).
+- **Shortcuts**: every global shortcut can be remapped or turned off: Windows view (⌘⇧E), Dock (⌘E), Claude Sessions (⌥⌘E), Prompt Composer (⌘⇧Space), cycling through apps (⌥Tab), and the four app keys (⌥1…⌥4). Click a shortcut in Settings and press the new keys. Esc cancels, ⌫ turns it off, ↺ puts back the default. If you give a shortcut that's already used by another action, that action loses it. In `config.json` it's `"shortcuts": {"dock": "ctrl+opt+d", "key1": ""}` (`""` = off). ⌘Tab is set separately (Nav / macOS).
 - **Editors**: windows of text editors (Zed, VS Code, Cursor, Windsurf, Sublime, Nova, JetBrains, Xcode, TextEdit, BBEdit) get **R, F, V** in the window view (then T, G, B), the column under your left hand. These letters are kept for editors, so other windows' letters skip them. To change the list, edit `"editorApps": [...]` (bundle ids) in `config.json`.
 - **Full screen**: a full-screen window (a video in VLC, an app in its own full-screen Space) gets **F** in the window view; editors then use R, V, T, G, B.
 - **YouTube**: a YouTube tab that's playing gets **Y** in the window view (Y is kept for it, so other windows' letters skip it).

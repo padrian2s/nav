@@ -1,0 +1,665 @@
+import AppKit
+import Carbon.HIToolbox
+
+// Prompt composer: a floating input panel over the frontmost iTerm2 window that sends to the active
+// session, with optional AI rewriting (DeepSeek / any OpenAI-compatible API) for Claude Code prompts.
+// ↵ send · ⇧↵ newline · ⌘I enhance (composer.enhanceShortcut) · ⌥↵ enhance + send · ⌘↵ send without Enter
+// ↑/↓ history (per tab) · esc hide. Resizable; size and offset are remembered.
+
+private let iTermBundleID = TabApp.iTerm.bundleID
+
+extension Shortcut {
+    /// A key press inside one of Nav's own windows.
+    func matches(_ event: NSEvent) -> Bool {
+        Int(event.keyCode) == keyCode
+            && event.modifierFlags.intersection([.control, .option, .shift, .command]) == modifiers
+    }
+}
+
+// MARK: - AI enhancer (DeepSeek, OpenAI-compatible)
+
+enum Enhancer {
+    struct Msg: Codable { let role: String; let content: String }
+    struct Req: Encodable { let model: String; let messages: [Msg]; let temperature: Double; let stream = false }
+    struct Resp: Decodable {
+        struct Choice: Decodable { let message: Msg }
+        let choices: [Choice]
+    }
+    struct APIError: Decodable { struct E: Decodable { let message: String }; let error: E }
+
+    static func systemPrompt(_ cfg: Config.ComposerConfig) -> String {
+        if !cfg.systemPrompt.isEmpty { return cfg.systemPrompt }
+        let lang = cfg.outputLanguage.isEmpty ? "English" : cfg.outputLanguage
+        return """
+        You rewrite a developer's rough request into a clear, expressive prompt for Claude Code, \
+        an autonomous AI coding agent working inside the developer's repository.
+
+        Rules:
+        - Preserve the original intent and every concrete detail exactly (file names, paths, commands, \
+        error messages, code snippets, constraints, numbers).
+        - Do not invent requirements, technologies, files or scope that the request does not state or clearly imply.
+        - Make the goal explicit up front. Add context, constraints and acceptance criteria only when the request implies them.
+        - For longer requests use a short structure (goal, then bullet points). Short requests stay short.
+        - No preamble, no greetings, no explanations, no questions back. Do not wrap the whole output in code fences.
+        - Write in \(lang).
+
+        Output only the rewritten prompt.
+        """
+    }
+
+    static func enhance(_ text: String, completion: @escaping (Result<String, Error>) -> Void) {
+        let cfg = Config.current.composer
+        let key = cfg.apiKey.isEmpty ? (ProcessInfo.processInfo.environment["DEEPSEEK_API_KEY"] ?? "") : cfg.apiKey
+        guard !key.isEmpty else {
+            return completion(.failure(msg("No API key: set composer.apiKey in ~/.config/nav/config.json")))
+        }
+        let base = cfg.baseURL.isEmpty ? "https://api.deepseek.com" : cfg.baseURL
+        guard let url = URL(string: base + "/chat/completions") else { return completion(.failure(msg("Bad baseURL"))) }
+        var req = URLRequest(url: url, timeoutInterval: 60)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONEncoder().encode(Req(
+            model: cfg.model.isEmpty ? "deepseek-chat" : cfg.model,
+            messages: [Msg(role: "system", content: systemPrompt(cfg)), Msg(role: "user", content: text)],
+            temperature: 0.3))
+
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            let result: Result<String, Error>
+            if let err { result = .failure(err) }
+            else if let data, let r = try? JSONDecoder().decode(Resp.self, from: data),
+                    let out = r.choices.first?.message.content.trimmingCharacters(in: .whitespacesAndNewlines),
+                    !out.isEmpty {
+                result = .success(out)
+            } else if let data, let e = try? JSONDecoder().decode(APIError.self, from: data) {
+                result = .failure(msg(e.error.message))
+            } else {
+                result = .failure(msg("HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)"))
+            }
+            DispatchQueue.main.async { completion(result) }
+        }.resume()
+    }
+
+    static func msg(_ s: String) -> NSError { NSError(domain: "Nav", code: 1, userInfo: [NSLocalizedDescriptionKey: s]) }
+}
+
+// MARK: - iTerm2 bridge
+
+enum ITerm {
+    static var app: NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: iTermBundleID).first
+    }
+
+    static var isFrontmost: Bool {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == iTermBundleID
+    }
+
+    /// Frame of iTerm2's front window in Cocoa coordinates (bottom-left origin).
+    static func frontWindowFrame() -> NSRect? {
+        guard let pid = app?.processIdentifier,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return nil }
+        for w in list {
+            guard (w[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  (w[kCGWindowLayer as String] as? Int) == 0,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+                  let x = b["X"], let y = b["Y"], let width = b["Width"], let height = b["Height"],
+                  width > 200, height > 120
+            else { continue }
+            let primaryH = NSScreen.screens.first?.frame.height ?? 0
+            return NSRect(x: x, y: primaryH - y - height, width: width, height: height)
+        }
+        return nil
+    }
+
+    struct TermFont { let font: NSFont; let hSpacing: CGFloat; let vSpacing: CGFloat }
+
+    /// Font of the given iTerm2 profile (falls back to the default profile), read from iTerm2's preferences.
+    static func font(profileName: String?) -> TermFont? {
+        guard let d = UserDefaults(suiteName: iTermBundleID),
+              let profiles = d.array(forKey: "New Bookmarks") as? [[String: Any]] else { return nil }
+        let defaultGuid = d.string(forKey: "Default Bookmark Guid")
+        let p = profiles.first { $0["Name"] as? String == profileName }
+            ?? profiles.first { $0["Guid"] as? String == defaultGuid }
+            ?? profiles.first
+        guard let p, let spec = p["Normal Font"] as? String else { return nil }
+        // Format: "<PostScriptName> <size>"
+        let parts = spec.split(separator: " ")
+        guard parts.count >= 2, let size = Double(parts.last!) else { return nil }
+        let name = parts.dropLast().joined(separator: " ")
+        guard let f = NSFont(name: name, size: size) else { return nil }
+        func num(_ k: String) -> CGFloat {
+            if let n = p[k] as? NSNumber { return CGFloat(n.doubleValue) }
+            if let s = p[k] as? String, let v = Double(s) { return CGFloat(v) }
+            return 1
+        }
+        return TermFont(font: f, hSpacing: num("Horizontal Spacing"), vSpacing: num("Vertical Spacing"))
+    }
+
+    struct SessionInfo: Equatable {
+        let id: String, name: String, profile: String, path: String
+        var label: String {
+            let home = NSHomeDirectory()
+            let p = path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
+            return [name, p].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+    }
+
+    private static let infoQueue = DispatchQueue(label: "nav.composer.session-info")
+    private static var infoScript: NSAppleScript?
+    private static let infoSource = """
+    tell application id "\(iTermBundleID)"
+        tell current session of current window
+            set sid to id
+            set nm to name
+            set pn to profile name
+            try
+                set pth to (variable named "session.path")
+            on error
+                set pth to ""
+            end try
+        end tell
+    end tell
+    return sid & (character id 31) & nm & (character id 31) & pn & (character id 31) & pth
+    """
+
+    /// Current session's id/name/profile/path. Runs on a private serial queue, calls back on main.
+    static func currentSession(_ completion: @escaping (SessionInfo?) -> Void) {
+        infoQueue.async {
+            if infoScript == nil { infoScript = NSAppleScript(source: infoSource) }
+            var err: NSDictionary?
+            let out = infoScript?.executeAndReturnError(&err).stringValue
+            var info: SessionInfo?
+            if let parts = out?.components(separatedBy: "\u{1f}"), parts.count == 4, !parts[0].isEmpty {
+                info = SessionInfo(id: parts[0], name: parts[1], profile: parts[2], path: parts[3])
+            }
+            DispatchQueue.main.async { completion(info) }
+        }
+    }
+
+    /// Send text to the current session. User text is passed as argv, never interpolated into script source.
+    /// Multi-line text is wrapped in bracketed-paste markers so TUIs like Claude Code receive it as one
+    /// paste instead of submitting at the first newline.
+    static func send(_ text: String, newline: Bool) {
+        var payload = text
+        if text.contains("\n") { payload = "\u{1b}[200~" + text + "\u{1b}[201~" }
+        let script = """
+        on run argv
+            tell application id "\(iTermBundleID)"
+                tell current session of current window
+                    write text (item 1 of argv) newline \(newline ? "YES" : "NO")
+                end tell
+            end tell
+        end run
+        """
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script, payload]
+        let err = Pipe()
+        p.standardError = err
+        p.terminationHandler = { proc in
+            if proc.terminationStatus != 0 {
+                let msg = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                NSLog("Nav composer: send failed: \(msg)")
+            }
+        }
+        try? p.run()
+    }
+}
+
+// MARK: - Panel
+
+final class ComposerPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+final class ComposerTextView: NSTextView {
+    var onSubmit: ((Bool) -> Void)?       // Bool = press Enter after
+    var onEnhance: ((Bool) -> Void)?      // Bool = send after enhancing
+    var onCancel: (() -> Void)?
+    var onHistory: ((Int) -> Void)?       // -1 older, +1 newer
+
+    override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if Composer.enhanceShortcut.matches(event) { onEnhance?(false); return }
+        switch Int(event.keyCode) {
+        case kVK_Return, kVK_ANSI_KeypadEnter:
+            if mods.contains(.shift) { insertNewlineIgnoringFieldEditor(nil); return }
+            if mods.contains(.option) { onEnhance?(true); return }
+            onSubmit?(!mods.contains(.command)); return
+        case kVK_Escape:
+            onCancel?(); return
+        case kVK_UpArrow where isCaretOnFirstLine:
+            onHistory?(-1); return
+        case kVK_DownArrow where isCaretOnLastLine:
+            onHistory?(1); return
+        default: break
+        }
+        super.keyDown(with: event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if Composer.enhanceShortcut.matches(event) { onEnhance?(false); return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    private var caret: Int { selectedRange().location }
+    private var isCaretOnFirstLine: Bool { !(string as NSString).substring(to: caret).contains("\n") }
+    private var isCaretOnLastLine: Bool { !(string as NSString).substring(from: caret).contains("\n") }
+}
+
+final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
+    let panel: ComposerPanel
+    let textView = ComposerTextView()
+    let scroll = NSScrollView()
+    let title = NSTextField(labelWithString: "✦ Prompt")
+    let hint = NSTextField(labelWithString: "")
+    let placeholder = NSTextField(labelWithString: "Describe what you want… \(Composer.enhanceShortcut.label) to enhance with AI")
+    let enhanceButton = NSButton(title: "✦ Enhance", target: nil, action: nil)
+    let spinner = NSProgressIndicator()
+    /// Per-tab state, keyed by iTerm2 session id.
+    struct TabState { var text = ""; var history: [String] = []; var historyIndex = 0; var draft = "" }
+    var tabs: [String: TabState] = [:]
+    var session: ITerm.SessionInfo?
+    var state = TabState()          // live state of the current tab
+    var followTimer: Timer?
+    var sessionTimer: Timer?
+    var enhancing = false
+    let target = NSTextField(labelWithString: "")
+
+    static var enhanceShortcut: Shortcut {
+        Shortcut(Config.current.composer.enhanceShortcut) ?? Shortcut(keyCode: kVK_ANSI_I, modifiers: .command)
+    }
+    static var defaultHint: String { "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘Z undo   esc" }
+    let pad: CGFloat = 14
+    let header: CGFloat = 30
+    let defaults = UserDefaults.standard
+
+    // Persisted geometry: size + offset of panel's bottom-center from iTerm window's bottom-center.
+    var savedSize: NSSize {
+        get {
+            let w = defaults.double(forKey: "composer.panelW"), h = defaults.double(forKey: "composer.panelH")
+            return w > 0 && h > 0 ? NSSize(width: w, height: h) : NSSize(width: 680, height: 150)
+        }
+        set { defaults.set(newValue.width, forKey: "composer.panelW"); defaults.set(newValue.height, forKey: "composer.panelH") }
+    }
+    var savedOffset: NSPoint {
+        get { defaults.object(forKey: "composer.panelDY") == nil ? NSPoint(x: 0, y: 28)
+              : NSPoint(x: defaults.double(forKey: "composer.panelDX"), y: defaults.double(forKey: "composer.panelDY")) }
+        set { defaults.set(newValue.x, forKey: "composer.panelDX"); defaults.set(newValue.y, forKey: "composer.panelDY") }
+    }
+
+    override init() {
+        panel = ComposerPanel(contentRect: NSRect(origin: .zero, size: NSSize(width: 680, height: 150)),
+                           styleMask: [.nonactivatingPanel, .titled, .resizable, .fullSizeContentView],
+                           backing: .buffered, defer: false)
+        super.init()
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        [.closeButton, .miniaturizeButton, .zoomButton].forEach { panel.standardWindowButton($0)?.isHidden = true }
+        panel.isMovable = false
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.minSize = NSSize(width: 360, height: 90)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.delegate = self
+
+        let fx = NSVisualEffectView()
+        fx.material = .hudWindow
+        fx.blendingMode = .behindWindow
+        fx.state = .active
+        panel.contentView = fx
+        let b = fx.bounds
+
+        title.font = .systemFont(ofSize: 11, weight: .semibold)
+        title.textColor = .secondaryLabelColor
+        title.sizeToFit()
+        title.frame.origin = NSPoint(x: pad, y: b.height - header + 8)
+        title.autoresizingMask = [.minYMargin]
+        fx.addSubview(title)
+
+        enhanceButton.bezelStyle = .inline
+        enhanceButton.controlSize = .small
+        enhanceButton.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        enhanceButton.toolTip = "Enhance with AI (\(Composer.enhanceShortcut.label))"
+        enhanceButton.target = self
+        enhanceButton.action = #selector(enhanceClicked)
+        enhanceButton.sizeToFit()
+        enhanceButton.frame.origin = NSPoint(x: title.frame.maxX + 8, y: b.height - header + 5)
+        enhanceButton.autoresizingMask = [.minYMargin]
+        fx.addSubview(enhanceButton)
+
+        target.font = .systemFont(ofSize: 10.5, weight: .medium)
+        target.textColor = .controlAccentColor
+        target.lineBreakMode = .byTruncatingMiddle
+        target.autoresizingMask = [.minYMargin]
+        fx.addSubview(target)
+
+        hint.stringValue = Self.defaultHint
+        hint.font = .systemFont(ofSize: 10.5, weight: .medium)
+        hint.textColor = .tertiaryLabelColor
+        hint.alignment = .right
+        hint.lineBreakMode = .byTruncatingHead
+        hint.autoresizingMask = [.minYMargin]
+        fx.addSubview(hint)
+
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        spinner.frame = NSRect(x: b.width - pad - 16, y: b.height - header + 7, width: 16, height: 16)
+        spinner.autoresizingMask = [.minXMargin, .minYMargin]
+        fx.addSubview(spinner)
+        layoutHeader()
+
+        let font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+        textView.font = font
+        textView.textColor = .labelColor
+        textView.insertionPointColor = .controlAccentColor
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.isContinuousSpellCheckingEnabled = false
+        textView.textContainerInset = NSSize(width: 0, height: 2)
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.delegate = self
+        textView.onSubmit = { [weak self] nl in self?.submit(newline: nl) }
+        textView.onEnhance = { [weak self] send in self?.enhance(thenSend: send) }
+        textView.onCancel = { [weak self] in self?.hide() }
+        textView.onHistory = { [weak self] d in self?.navigateHistory(d) }
+
+        scroll.frame = NSRect(x: pad, y: pad - 4, width: b.width - pad * 2, height: b.height - header - pad + 4)
+        scroll.autoresizingMask = [.width, .height]
+        scroll.documentView = textView
+        textView.frame = NSRect(origin: .zero, size: scroll.contentSize)
+        textView.minSize = NSSize(width: 0, height: scroll.contentSize.height)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+        fx.addSubview(scroll)
+
+        placeholder.font = font
+        placeholder.textColor = .placeholderTextColor
+        placeholder.sizeToFit()
+        placeholder.frame.origin = NSPoint(x: pad, y: scroll.frame.maxY - placeholder.frame.height - 2)
+        placeholder.autoresizingMask = [.minYMargin]
+        fx.addSubview(placeholder)
+    }
+
+    var isVisible: Bool { panel.isVisible }
+
+    func toggle() { isVisible ? hide() : show() }
+
+    func show() {
+        guard let frame = ITerm.frontWindowFrame() else { NSSound.beep(); return }
+        place(over: frame)
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        panel.makeFirstResponder(textView)
+        startFollowing()
+        if session == nil { applyTermFont(ITerm.font(profileName: nil)) }
+        refreshSession()
+        sessionTimer?.invalidate()
+        sessionTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+            self?.refreshSession()
+        }
+    }
+
+    private var sessionQueryInFlight = false
+
+    private func refreshSession() {
+        guard !sessionQueryInFlight else { return }
+        sessionQueryInFlight = true
+        ITerm.currentSession { [weak self] info in
+            guard let self else { return }
+            self.sessionQueryInFlight = false
+            guard let info, info != self.session else { return }
+            self.switchTo(info)
+        }
+    }
+
+    /// Swap per-tab draft/history when the active iTerm2 session changes; refresh font + target label.
+    private func switchTo(_ info: ITerm.SessionInfo) {
+        let old = session
+        if let old, old.id != info.id {
+            state.text = textView.string
+            tabs[old.id] = state
+            state = tabs[info.id] ?? TabState()
+            setText(state.text)
+            textView.undoManager?.removeAllActions()
+        } else if old == nil {
+            state = tabs[info.id] ?? state
+        }
+        if old?.profile != info.profile { applyTermFont(ITerm.font(profileName: info.profile)) }
+        session = info
+        target.stringValue = "→ " + info.label
+        target.toolTip = "Sending to: \(info.name)\n\(info.path)"
+        layoutHeader()
+    }
+
+    func windowDidResize(_ notification: Notification) { layoutHeader() }
+
+    /// title · [Enhance] · → target ……… hints · spinner
+    private func layoutHeader() {
+        guard let b = panel.contentView?.bounds else { return }
+        let y = b.height - header + 8
+        target.sizeToFit()
+        let x0 = enhanceButton.frame.maxX + 10
+        let right = b.width - pad - 22
+        let avail = right - x0
+        let tw = min(target.frame.width, max(avail * 0.55, 80))
+        target.frame = NSRect(x: x0, y: y, width: tw, height: 14)
+        let hx = x0 + tw + 12
+        hint.frame = NSRect(x: hx, y: y, width: max(right - hx, 0), height: 14)
+        hint.isHidden = hint.frame.width < 60
+    }
+
+    /// Match iTerm2's font, size, and cell spacing.
+    func applyTermFont(_ tf: ITerm.TermFont?) {
+        let font = tf?.font ?? NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+        let advance = font.maximumAdvancement.width
+        let kern = advance * ((tf?.hSpacing ?? 1) - 1)
+        let para = NSMutableParagraphStyle()
+        para.lineHeightMultiple = tf?.vSpacing ?? 1
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font, .kern: kern, .paragraphStyle: para, .foregroundColor: NSColor.labelColor,
+        ]
+        textView.font = font
+        textView.typingAttributes = attrs
+        if let ts = textView.textStorage, ts.length > 0 {
+            ts.setAttributes(attrs, range: NSRange(location: 0, length: ts.length))
+        }
+        placeholder.font = font
+        placeholder.sizeToFit()
+        placeholder.frame.origin = NSPoint(x: pad, y: scroll.frame.maxY - placeholder.frame.height - 2)
+    }
+
+    func hide() {
+        dismissQuietly()
+        ITerm.app?.activate()
+    }
+
+    /// Hide without re-activating iTerm2 (used when the user switches to another app).
+    func dismissQuietly() {
+        followTimer?.invalidate(); followTimer = nil
+        sessionTimer?.invalidate(); sessionTimer = nil
+        panel.orderOut(nil)
+    }
+
+    private func startFollowing() {
+        followTimer?.invalidate()
+        followTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            guard let self, !self.panel.inLiveResize, let f = ITerm.frontWindowFrame() else { return }
+            self.place(over: f)
+        }
+    }
+
+    /// Position from remembered size + offset, clamped so it fits inside the iTerm window.
+    func place(over win: NSRect) {
+        let s = savedSize, o = savedOffset
+        let w = min(s.width, win.width - 16), h = min(s.height, win.height - 16)
+        var x = win.midX + o.x - w / 2
+        var y = win.minY + o.y
+        x = max(win.minX + 8, min(x, win.maxX - 8 - w))
+        y = max(win.minY + 8, min(y, win.maxY - 8 - h))
+        let f = NSRect(x: x.rounded(), y: y.rounded(), width: w.rounded(), height: h.rounded())
+        if panel.frame != f { panel.setFrame(f, display: true) }
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        let f = panel.frame
+        savedSize = f.size
+        if let win = ITerm.frontWindowFrame() {
+            savedOffset = NSPoint(x: f.midX - win.midX, y: f.minY - win.minY)
+        }
+    }
+
+    func textDidChange(_ notification: Notification) {
+        placeholder.isHidden = !textView.string.isEmpty
+        textView.scrollRangeToVisible(textView.selectedRange())
+    }
+
+    private func submit(newline: Bool) {
+        guard !enhancing else { return }
+        let text = textView.string
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if newline { ITerm.send("", newline: true) }
+            return
+        }
+        ITerm.send(text, newline: newline)
+        if state.history.last != text { state.history.append(text) }
+        state.historyIndex = state.history.count
+        state.draft = ""
+        setText("")
+    }
+
+    @objc private func enhanceClicked() { enhance(thenSend: false) }
+
+    private func enhance(thenSend: Bool) {
+        let text = textView.string
+        guard !enhancing, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        enhancing = true
+        enhanceButton.isEnabled = false
+        textView.isEditable = false
+        spinner.startAnimation(nil)
+        hint.stringValue = "enhancing with AI…"
+        let origin = session?.id
+        Enhancer.enhance(text) { [weak self] result in
+            guard let self else { return }
+            if let origin, origin != self.session?.id {
+                // User switched tabs meanwhile: park the result in the original tab's draft.
+                self.enhancing = false
+                self.enhanceButton.isEnabled = true
+                self.textView.isEditable = true
+                self.spinner.stopAnimation(nil)
+                self.hint.stringValue = Self.defaultHint
+                if case .success(let out) = result { self.tabs[origin, default: TabState()].text = out }
+                return
+            }
+            self.enhancing = false
+            self.enhanceButton.isEnabled = true
+            self.textView.isEditable = true
+            self.spinner.stopAnimation(nil)
+            switch result {
+            case .success(let out):
+                self.replaceUndoably(with: out)
+                self.hint.stringValue = Self.defaultHint
+                if thenSend { self.submit(newline: true) }
+            case .failure(let e):
+                self.hint.stringValue = "⚠︎ " + e.localizedDescription
+                NSSound.beep()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                    if self?.enhancing == false { self?.hint.stringValue = Self.defaultHint }
+                }
+            }
+        }
+    }
+
+    /// Replace all text through the text system so ⌘Z restores the original.
+    private func replaceUndoably(with s: String) {
+        let all = NSRange(location: 0, length: (textView.string as NSString).length)
+        if textView.shouldChangeText(in: all, replacementString: s) {
+            textView.textStorage?.replaceCharacters(in: all, with: NSAttributedString(string: s, attributes: textView.typingAttributes))
+            textView.didChangeText()
+        }
+        textView.setSelectedRange(NSRange(location: (s as NSString).length, length: 0))
+        textView.scrollToEndOfDocument(nil)
+    }
+
+    private func navigateHistory(_ delta: Int) {
+        guard !state.history.isEmpty else { return }
+        if state.historyIndex == state.history.count { state.draft = textView.string }
+        let next = max(0, min(state.history.count, state.historyIndex + delta))
+        guard next != state.historyIndex else { return }
+        state.historyIndex = next
+        setText(next == state.history.count ? state.draft : state.history[next])
+    }
+
+    private func setText(_ s: String) {
+        textView.string = s
+        if let ts = textView.textStorage, ts.length > 0 {
+            ts.setAttributes(textView.typingAttributes, range: NSRange(location: 0, length: ts.length))
+        }
+        textView.setSelectedRange(NSRange(location: (s as NSString).length, length: 0))
+        textDidChange(Notification(name: NSText.didChangeNotification))
+    }
+}
+
+
+extension Composer {
+    /// The global shortcut: from another app, bring iTerm2 forward first.
+    func toggleFromShortcut() {
+        if isVisible { return hide() }
+        if ITerm.isFrontmost { return show() }
+        guard let app = ITerm.app else { return NSSound.beep() }
+        app.activate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.show() }
+    }
+
+    /// Hide when the user moves to an app other than iTerm2 or Nav.
+    func observeFrontmostApp() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self, self.isVisible else { return }
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if app?.bundleIdentifier != iTermBundleID, app?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                self.dismissQuietly()
+            }
+        }
+    }
+}
+
+/// Nav is an agent app with no menu bar, so ⌘C/⌘V/⌘X/⌘A/⌘Z in its text fields need an Edit menu.
+enum EditMenu {
+    static func install() {
+        let main = NSMenu()
+        let editItem = NSMenuItem()
+        main.addItem(editItem)
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        NSApp.mainMenu = main
+    }
+}
