@@ -603,7 +603,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     static var enhanceShortcut: Shortcut {
         Shortcut(Config.current.composer.enhanceShortcut) ?? Shortcut(keyCode: kVK_ANSI_I, modifiers: .command)
     }
-    static var defaultHint: String { "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘K edit selection   ⌘1–5 kind   ⌥1–5 size   ⌘⇧1–3 area   ⌘W close" }
+    static var defaultHint: String { "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘K edit selection   ⌘W close" }
     let pad: CGFloat = 14
     /// Two rows: title, Enhance, target, hints, close; then kind, size, area.
     let header: CGFloat = 56
@@ -679,6 +679,11 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
             for (i, option) in options.enumerated() {
                 let key = control === presetControl ? "⌘\(i + 1)" : control === levelControl ? "⌥\(i + 1)" : "⌘⇧\(i + 1)"
                 control.setToolTip("\(option.2)  (\(key))", forSegment: i)
+                // The shortcut is on the button: "Spec ⌘1", the key smaller and dimmer.
+                let image = Self.segmentImage(option.1, key)
+                control.setLabel("", forSegment: i)
+                control.setImage(image, forSegment: i)
+                control.setWidth(image.size.width + 10, forSegment: i)
             }
             control.target = self
             control.action = action
@@ -896,8 +901,10 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         levelControl.selectedSegment = Enhancer.levels.firstIndex { $0.0 == cfg.enhanceLevel } ?? 2
         focusControl.selectedSegment = Composer.focuses.firstIndex { $0.0 == cfg.enhanceFocus } ?? 2
         // grammar fixes don't depend on the kind or the area
-        presetControl.isEnabled = cfg.enhanceLevel != "fix"
-        focusControl.isEnabled = cfg.enhanceLevel != "fix"
+        for control in [presetControl, focusControl] {
+            control.isEnabled = cfg.enhanceLevel != "fix"
+            control.alphaValue = control.isEnabled ? 1 : 0.4   // the drawn labels don't dim by themselves
+        }
         updateBudget()
     }
 
@@ -906,6 +913,25 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         let w = Enhancer.words(textView.string)
         budgetLabel.stringValue = Enhancer.wordBudget(level: cfg.enhanceLevel, inputWords: w)
             .map { "\(w) → ≤ \($0) words" } ?? "\(w) words, same length"
+        layoutHeader()
+    }
+
+    /// A segment's face: its name, then its shortcut in a smaller, dimmer font. Drawn when shown,
+    /// so the colors follow light and dark mode.
+    static func segmentImage(_ name: String, _ key: String) -> NSImage {
+        let nameAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 10, weight: .medium)]
+        let keyAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 8.5, weight: .medium)]
+        let n = (name as NSString).size(withAttributes: nameAttrs), k = (key as NSString).size(withAttributes: keyAttrs)
+        let size = NSSize(width: ceil(n.width + 4 + k.width), height: ceil(n.height))
+        let image = NSImage(size: size, flipped: false) { _ in
+            var a = nameAttrs; a[.foregroundColor] = NSColor.labelColor
+            (name as NSString).draw(at: .zero, withAttributes: a)
+            var b = keyAttrs; b[.foregroundColor] = NSColor.tertiaryLabelColor
+            (key as NSString).draw(at: NSPoint(x: n.width + 4, y: (n.height - k.height) / 2), withAttributes: b)
+            return true
+        }
+        image.isTemplate = false
+        return image
     }
 
     /// A keyboard shortcut picked an option: select it as a click would, and say what it is now.
@@ -1014,9 +1040,11 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         let x0 = enhanceButton.frame.maxX + 10
         let right = b.width - pad - 46
         let avail = right - x0
-        let tw = min(target.frame.width, max(avail * 0.55, 80))
+        let tw = min(target.frame.width, max(avail * 0.45, 80))
         target.frame = NSRect(x: x0, y: y, width: tw, height: 14)
-        let hx = x0 + tw + 12
+        budgetLabel.sizeToFit()
+        budgetLabel.frame = NSRect(x: x0 + tw + 12, y: y, width: budgetLabel.frame.width, height: 14)
+        let hx = budgetLabel.frame.maxX + 12
         hint.frame = NSRect(x: hx, y: y, width: max(right - hx, 0), height: 14)
         hint.isHidden = hint.frame.width < 60
     }
