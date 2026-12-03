@@ -397,6 +397,12 @@ final class ComposerTextView: NSTextView {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if Composer.enhanceShortcut.matches(event) { onEnhance?(false); return true }
+        // ⌘V with an image: the Edit menu's Paste is disabled for a plain-text view, so it never gets there.
+        if Int(event.keyCode) == kVK_ANSI_V,
+           event.modifierFlags.intersection([.control, .option, .shift, .command]) == .command,
+           onPasteImages?(.general) == true {
+            return true
+        }
         if Int(event.keyCode) == kVK_ANSI_W,
            event.modifierFlags.intersection([.control, .option, .shift, .command]) == .command {
             onClose?(); return true
