@@ -687,18 +687,24 @@ struct SettingsView: View {
                 header("ENHANCE")
                 card {
                     row {
-                        described("How much to change", "Low fixes grammar only; Verbose writes a full brief.")
+                        described("Kind of prompt", "Spec is for new features; the others shape bug fixes, refactors, plans and questions.")
                     } trailing: {
-                        segmented($model.config.composer.enhanceLevel, [("Low", "low"), ("Med", "medium"), ("Verbose", "verbose")])
+                        segmented($model.config.composer.enhancePreset, Enhancer.presets.map { ($0.1, $0.0) })
                     }
                     separator
                     row {
-                        described("Area", "The vocabulary and checks Med and Verbose use.")
+                        described("How much to add", "Fix: grammar only. S to XL: each size has a word budget (M ≈ 110 words for a one-liner).")
+                    } trailing: {
+                        segmented($model.config.composer.enhanceLevel, Enhancer.levels.map { ($0.1, $0.0) })
+                    }
+                    separator
+                    row {
+                        described("Area", "The vocabulary and checks the rewrite uses.")
                     } trailing: {
                         segmented($model.config.composer.enhanceFocus, [("Backend", "backend"), ("UI", "ui"), ("Both", "combined")])
                     }
                 }
-                note("Both can also be switched in the composer's header. ⌘I enhances, ⌥↵ enhances and sends, ⌘K rewrites the selected text.")
+                note("All three can also be switched in the composer's second row. ⌘I enhances, ⌥↵ enhances and sends, ⌘K rewrites the selected text.")
             }
         }
     }

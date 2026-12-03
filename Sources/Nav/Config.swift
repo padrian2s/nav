@@ -85,8 +85,10 @@ struct Config: Codable {
         var systemPrompt = ""
         /// Key inside the composer that rewrites the text with AI.
         var enhanceShortcut = "cmd+i"
-        /// How much the rewrite changes: "low" (grammar only), "medium" or "verbose" (extended).
-        var enhanceLevel = "medium"
+        /// How much the rewrite adds: "fix" (grammar only), "s", "m", "l" or "xl" (a word budget each).
+        var enhanceLevel = "m"
+        /// What kind of prompt to write: "spec", "bug", "refactor", "plan" or "ask".
+        var enhancePreset = "spec"
         /// What the request is about: "backend", "ui" or "combined".
         var enhanceFocus = "combined"
 
@@ -101,7 +103,9 @@ struct Config: Codable {
             outputLanguage = try c.decodeIfPresent(String.self, forKey: .outputLanguage) ?? d.outputLanguage
             systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? d.systemPrompt
             enhanceShortcut = try c.decodeIfPresent(String.self, forKey: .enhanceShortcut) ?? d.enhanceShortcut
-            enhanceLevel = try c.decodeIfPresent(String.self, forKey: .enhanceLevel) ?? d.enhanceLevel
+            let level = try c.decodeIfPresent(String.self, forKey: .enhanceLevel) ?? d.enhanceLevel
+            enhanceLevel = ["low": "fix", "medium": "m", "verbose": "l"][level] ?? level   // older names
+            enhancePreset = try c.decodeIfPresent(String.self, forKey: .enhancePreset) ?? d.enhancePreset
             enhanceFocus = try c.decodeIfPresent(String.self, forKey: .enhanceFocus) ?? d.enhanceFocus
         }
     }

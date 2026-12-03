@@ -30,25 +30,51 @@ enum Enhancer {
     }
     struct APIError: Decodable { struct E: Decodable { let message: String }; let error: E }
 
-    static func systemPrompt(_ cfg: Config.ComposerConfig) -> String {
+    /// The kinds of prompt the composer writes: id, label, what it's for.
+    static let presets = [("spec", "Spec", "Define a feature: behavior, requirements, edge cases, acceptance criteria"),
+                          ("bug", "Bug", "Fix a bug: what happens, what should, where to look, a regression test"),
+                          ("refactor", "Refactor", "Restructure code without changing what it does"),
+                          ("plan", "Plan", "Investigate and propose a plan first; no code changes yet"),
+                          ("ask", "Ask", "A question about the code: explain, find, compare")]
+    /// How much the rewrite adds; each size has a word budget.
+    static let levels = [("fix", "Fix", "Grammar and spelling only"),
+                         ("s", "S", "Clearer wording, about as long as you wrote"),
+                         ("m", "M", "A goal and a few key points"),
+                         ("l", "L", "A short structured brief"),
+                         ("xl", "XL", "A full brief with things to consider and how to verify")]
+
+    static func words(_ text: String) -> Int { text.split(whereSeparator: \.isWhitespace).count }
+
+    /// The most words the rewrite may use, given how long the request is; nil for "fix" (same length).
+    static func wordBudget(level: String, inputWords w: Int) -> Int? {
+        switch level {
+        case "s": max(40, w * 3 / 2)
+        case "m": max(110, w * 2)
+        case "l": max(220, w * 3)
+        case "xl": max(400, w * 4)
+        default: nil
+        }
+    }
+
+    static func systemPrompt(_ cfg: Config.ComposerConfig, inputWords: Int) -> String {
         if !cfg.systemPrompt.isEmpty { return cfg.systemPrompt }
         let lang = cfg.outputLanguage.isEmpty ? "English" : cfg.outputLanguage
-        switch cfg.enhanceLevel {
-        case "low": return lowPrompt(lang)
-        case "verbose": return verbosePrompt(lang, focus: cfg.enhanceFocus)
-        default: return mediumPrompt(lang, focus: cfg.enhanceFocus)
-        }
+        guard let budget = wordBudget(level: cfg.enhanceLevel, inputWords: inputWords) else { return lowPrompt(lang) }
+        return structuredPrompt(lang, preset: cfg.enhancePreset, level: cfg.enhanceLevel, focus: cfg.enhanceFocus,
+                                budget: budget, inputWords: inputWords)
     }
 
     static func temperature(_ cfg: Config.ComposerConfig) -> Double {
         switch cfg.enhanceLevel {
-        case "low": 0.1
-        case "verbose": 0.4
+        case "fix": 0.1
+        case "s": 0.2
+        case "l": 0.35
+        case "xl": 0.4
         default: 0.3
         }
     }
 
-    /// Low: a copy edit. Same words, same length, same structure.
+    /// Fix: a copy edit. Same words, same length, same structure.
     private static func lowPrompt(_ lang: String) -> String {
         """
         You are a copy editor for a developer's message to Claude Code, an AI coding agent.
@@ -66,59 +92,85 @@ enum Enhancer {
         """
     }
 
-    /// Medium: a clear, well-structured prompt that says what the request says, and nothing more.
-    private static func mediumPrompt(_ lang: String, focus: String) -> String {
+    /// S to XL: a prompt of the chosen kind, inside a word budget.
+    private static func structuredPrompt(_ lang: String, preset: String, level: String, focus: String,
+                                         budget: Int, inputWords: Int) -> String {
         """
-        You rewrite a developer's rough request into a clear prompt for Claude Code, \
-        an autonomous AI coding agent working inside the developer's repository.
+        You turn a developer's rough request into a prompt for Claude Code, an autonomous AI coding agent \
+        working inside the developer's repository.
 
-        Area of the request: \(focusName(focus)).
+        Kind of prompt: \(presetName(preset)).
+        Area: \(focusName(focus)).
+
+        LENGTH: at most \(budget) words (the request has \(inputWords)). This is a hard limit, not a target: \
+        a simple request gets a short prompt. Spend the words on what the agent needs, not on filler.
+
+        FORMAT: \(format(level: level, preset: preset, focus: focus))
 
         Rules:
         - Preserve the original intent and every concrete detail exactly (file names, paths, commands, \
         error messages, code snippets, constraints, numbers).
-        - Keep image placeholders such as [Image #1] exactly as written, next to the text that refers to them.
-        - Do not invent requirements, technologies, files or scope that the request does not state or clearly imply.
-        - Start with the goal in one sentence. Then, only if the request implies them, add the key points: \
-        what to change, constraints, and how to tell it works.
+        - Keep image placeholders such as [Image #1] exactly as written, next to the text that refers to them; \
+        tell the agent to look at the image where it matters.
+        - Never state as fact anything the request does not say: no invented files, APIs, libraries, numbers or \
+        designs. Where a detail is missing, tell the agent to find it in the code or to choose and say what it chose.
+        - Do not widen the scope: points to check are not new features.
         - Use the vocabulary of the area: \(focusTerms(focus)).
-        - Short requests stay short (a few sentences). Longer ones get a goal line plus a few bullet points.
-        - No preamble, no greetings, no explanations, no questions back. Do not wrap the whole output in code fences.
-        - Write in \(lang).
-
-        Output only the rewritten prompt.
-        """
-    }
-
-    /// Verbose: an extended brief, with the checks an expert in the area would ask for.
-    private static func verbosePrompt(_ lang: String, focus: String) -> String {
-        """
-        You turn a developer's rough request into a thorough, well-structured brief for Claude Code, \
-        an autonomous AI coding agent working inside the developer's repository.
-
-        Area of the request: \(focusName(focus)).
-
-        Write these sections, as short Markdown headings, and leave out any that would be empty:
-        ## Goal: what to achieve and why, in one or two sentences.
-        ## Context: what the request says about the current state, the problem or the files involved.
-        ## Requirements: concrete, numbered changes the agent must make.
-        ## Constraints: what must not change, conventions to follow, things to avoid.
-        ## Things to consider: \(focusChecklist(focus)) Keep only the points that matter for this request.
-        ## Done when: verifiable acceptance criteria, and how to verify them (\(focusVerification(focus))).
-
-        Rules:
-        - Preserve the original intent and every concrete detail exactly (file names, paths, commands, \
-        error messages, code snippets, constraints, numbers).
-        - Keep image placeholders such as [Image #1] exactly as written, next to the text that refers to them.
-        - Never state as fact anything the request does not say: no invented files, APIs, libraries or numbers. \
-        Where something is unknown, tell the agent to find it in the codebase first (e.g. "find where X is handled").
-        - "Things to consider" are points to check, not new features: do not widen the scope of the request.
-        - Ask the agent to read the relevant code before changing it, and to match the existing patterns.
         - No preamble, no greetings, no closing remarks, no questions back. Do not wrap the whole output in code fences.
         - Write in \(lang).
 
-        Output only the brief.
+        Output only the prompt.
         """
+    }
+
+    private static func presetName(_ preset: String) -> String {
+        switch preset {
+        case "bug": "a bug fix (what goes wrong, what should happen, find the root cause, prove the fix)"
+        case "refactor": "a refactoring (restructure the code; behavior and public interfaces stay the same)"
+        case "plan": "a request for a plan (investigate the code and propose how to do it; change no code yet)"
+        case "ask": "a question about the code (the agent answers; it changes nothing)"
+        default: "a feature spec (what to build, how it behaves, how to tell it is done)"
+        }
+    }
+
+    /// What the M size covers, by kind.
+    private static func keyPoints(_ preset: String) -> String {
+        switch preset {
+        case "bug": "what happens, what should happen, how to reproduce it, where to look, and a regression test"
+        case "refactor": "what to restructure and why, what must not change, and that the existing tests still pass"
+        case "plan": "what to investigate, the questions to answer, options to compare, and that the deliverable is a plan, not code"
+        case "ask": "the exact question, the context it needs, and what the answer should include"
+        default: "the behavior to build, the key requirements, the edge cases that matter, and how to tell it is done"
+        }
+    }
+
+    /// The headings the L and XL sizes use, by kind.
+    private static func sections(_ preset: String) -> String {
+        switch preset {
+        case "bug": "Problem, Steps to reproduce, Expected vs actual, Where to look, Fix (the root cause, not the symptom), Done when"
+        case "refactor": "Goal, Scope, Must not change, Approach, Done when"
+        case "plan": "Goal, What to investigate, Questions to answer, Options to compare, Deliverable (a plan to review; no code changes)"
+        case "ask": "Question, Context, What the answer should cover"
+        default: "Goal, Behavior (what the user or caller sees, step by step), Requirements, Edge cases, Out of scope, Acceptance criteria"
+        }
+    }
+
+    private static func format(level: String, preset: String, focus: String) -> String {
+        switch level {
+        case "s":
+            return "plain prose, one to four sentences, no headings and no bullet points. Make the request clear " +
+                "and unambiguous, phrased as \(presetName(preset)); add only what it clearly implies."
+        case "m":
+            return "one sentence with the goal, then three to six short bullet points covering \(keyPoints(preset)). " +
+                "No headings. Leave out points the request gives nothing for."
+        case "l":
+            return "short Markdown headings (##): \(sections(preset)). One to four brief bullet points under each; " +
+                "leave out any section that would be empty or guesswork."
+        default:
+            return "Markdown headings (##): \(sections(preset)), then Things to consider (\(focusChecklist(focus)) " +
+                "Keep only the points that matter here) and How to verify (\(focusVerification(focus))). " +
+                "Bullet points, no long paragraphs. Ask the agent to read the relevant code first and match its patterns."
+        }
     }
 
     private static func focusName(_ focus: String) -> String {
@@ -162,7 +214,8 @@ enum Enhancer {
 
     static func enhance(_ text: String, completion: @escaping (Result<String, Error>) -> Void) {
         let cfg = Config.current.composer
-        complete(system: systemPrompt(cfg), user: text, temperature: temperature(cfg), completion: completion)
+        complete(system: systemPrompt(cfg, inputWords: words(text)), user: text, temperature: temperature(cfg),
+                 completion: completion)
     }
 
     /// Rewrites only `selection` (a part of `text`) as `instruction` says; returns the new selection.
@@ -502,14 +555,12 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     var dragging = false
     let thumbs = NSStackView()
     let thumbHeight: CGFloat = 52
-    /// How much the AI rewrites, and what the request is about; saved to the config.
-    static let levels = [("low", "Low", "Grammar and spelling only"),
-                         ("medium", "Med", "A clear prompt, nothing added"),
-                         ("verbose", "Verbose", "An extended brief: requirements, things to consider, done when")]
+    /// What kind of prompt, how much the AI adds, and the area; saved to the config.
     static let focuses = [("backend", "Backend", "Server, APIs, data"),
                           ("ui", "UI", "Screens, components, interaction"),
                           ("combined", "Both", "Backend and UI together")]
-    let levelControl = NSSegmentedControl(labels: Composer.levels.map(\.1), trackingMode: .selectOne, target: nil, action: nil)
+    let presetControl = NSSegmentedControl(labels: Enhancer.presets.map(\.1), trackingMode: .selectOne, target: nil, action: nil)
+    let levelControl = NSSegmentedControl(labels: Enhancer.levels.map(\.1), trackingMode: .selectOne, target: nil, action: nil)
     let focusControl = NSSegmentedControl(labels: Composer.focuses.map(\.1), trackingMode: .selectOne, target: nil, action: nil)
     /// Per-tab state, keyed by iTerm2 session id.
     struct TabState { var text = ""; var history: [String] = []; var historyIndex = 0; var draft = "" }
@@ -520,20 +571,24 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     var sessionTimer: Timer?
     var enhancing = false
     let target = NSTextField(labelWithString: "")
+    /// "≤ 110 words": the budget of the chosen size for the text as it is now.
+    let budgetLabel = NSTextField(labelWithString: "")
 
     static var enhanceShortcut: Shortcut {
         Shortcut(Config.current.composer.enhanceShortcut) ?? Shortcut(keyCode: kVK_ANSI_I, modifiers: .command)
     }
     static var defaultHint: String { "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘K edit selection   ⌘Z undo   ⌘W close" }
     let pad: CGFloat = 14
-    let header: CGFloat = 30
+    /// Two rows: title, Enhance, target, hints, close; then kind, size, area.
+    let header: CGFloat = 56
+    let row1: CGFloat = 30
     let defaults = UserDefaults.standard
 
     // Persisted geometry: size + offset of panel's bottom-center from iTerm window's bottom-center.
     var savedSize: NSSize {
         get {
             let w = defaults.double(forKey: "composer.panelW"), h = defaults.double(forKey: "composer.panelH")
-            return w > 0 && h > 0 ? NSSize(width: w, height: h) : NSSize(width: 680, height: 150)
+            return w > 0 && h > 0 ? NSSize(width: w, height: h) : NSSize(width: 680, height: 180)
         }
         set { defaults.set(newValue.width, forKey: "composer.panelW"); defaults.set(newValue.height, forKey: "composer.panelH") }
     }
@@ -544,7 +599,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     }
 
     override init() {
-        panel = ComposerPanel(contentRect: NSRect(origin: .zero, size: NSSize(width: 680, height: 150)),
+        panel = ComposerPanel(contentRect: NSRect(origin: .zero, size: NSSize(width: 680, height: 180)),
                            styleMask: [.nonactivatingPanel, .titled, .resizable, .fullSizeContentView],
                            backing: .buffered, defer: false)
         super.init()
@@ -559,7 +614,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.minSize = NSSize(width: 360, height: 90)
+        panel.minSize = NSSize(width: 360, height: 116)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.delegate = self
 
@@ -573,7 +628,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         title.font = .systemFont(ofSize: 11, weight: .semibold)
         title.textColor = .secondaryLabelColor
         title.sizeToFit()
-        title.frame.origin = NSPoint(x: pad, y: b.height - header + 8)
+        title.frame.origin = NSPoint(x: pad, y: b.height - row1 + 8)
         title.autoresizingMask = [.minYMargin]
         fx.addSubview(title)
 
@@ -585,12 +640,13 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         enhanceButton.action = #selector(enhanceClicked)
         enhanceButton.refusesFirstResponder = true
         enhanceButton.sizeToFit()
-        enhanceButton.frame.origin = NSPoint(x: title.frame.maxX + 8, y: b.height - header + 5)
+        enhanceButton.frame.origin = NSPoint(x: title.frame.maxX + 8, y: b.height - row1 + 5)
         enhanceButton.autoresizingMask = [.minYMargin]
         fx.addSubview(enhanceButton)
 
-        var x = enhanceButton.frame.maxX + 8
-        for (control, options, action) in [(levelControl, Composer.levels, #selector(levelChanged)),
+        var x = pad
+        for (control, options, action) in [(presetControl, Enhancer.presets, #selector(presetChanged)),
+                                           (levelControl, Enhancer.levels, #selector(levelChanged)),
                                            (focusControl, Composer.focuses, #selector(focusChanged))] {
             control.controlSize = .mini
             control.font = .systemFont(ofSize: 10, weight: .medium)
@@ -599,11 +655,17 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
             control.action = action
             control.refusesFirstResponder = true   // keep typing in the text
             control.sizeToFit()
-            control.frame.origin = NSPoint(x: x, y: b.height - header + 6)
+            control.frame.origin = NSPoint(x: x, y: b.height - header + 5)
             control.autoresizingMask = [.minYMargin]
             fx.addSubview(control)
-            x = control.frame.maxX + 6
+            x = control.frame.maxX + 10
         }
+        budgetLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        budgetLabel.textColor = .tertiaryLabelColor
+        budgetLabel.toolTip = "The most words the rewrite may use at this size"
+        budgetLabel.frame = NSRect(x: x, y: b.height - header + 7, width: 120, height: 14)
+        budgetLabel.autoresizingMask = [.minYMargin]
+        fx.addSubview(budgetLabel)
         syncEnhanceOptions()
 
         target.font = .systemFont(ofSize: 10.5, weight: .medium)
@@ -631,11 +693,11 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         closeButton.toolTip = "Close (⌘W)"
         closeButton.target = self
         closeButton.action = #selector(closeClicked)
-        closeButton.frame = NSRect(x: b.width - pad - 16, y: b.height - header + 7, width: 16, height: 16)
+        closeButton.frame = NSRect(x: b.width - pad - 16, y: b.height - row1 + 7, width: 16, height: 16)
         closeButton.autoresizingMask = [.minXMargin, .minYMargin]
         fx.addSubview(closeButton)
 
-        spinner.frame = NSRect(x: b.width - pad - 40, y: b.height - header + 7, width: 16, height: 16)
+        spinner.frame = NSRect(x: b.width - pad - 40, y: b.height - row1 + 7, width: 16, height: 16)
         spinner.autoresizingMask = [.minXMargin, .minYMargin]
         fx.addSubview(spinner)
         layoutHeader()
@@ -800,14 +862,32 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
     private func syncEnhanceOptions() {
         let cfg = Config.current.composer
-        levelControl.selectedSegment = Composer.levels.firstIndex { $0.0 == cfg.enhanceLevel } ?? 1
+        presetControl.selectedSegment = Enhancer.presets.firstIndex { $0.0 == cfg.enhancePreset } ?? 0
+        levelControl.selectedSegment = Enhancer.levels.firstIndex { $0.0 == cfg.enhanceLevel } ?? 2
         focusControl.selectedSegment = Composer.focuses.firstIndex { $0.0 == cfg.enhanceFocus } ?? 2
-        focusControl.isEnabled = cfg.enhanceLevel != "low"   // grammar fixes don't depend on the area
+        // grammar fixes don't depend on the kind or the area
+        presetControl.isEnabled = cfg.enhanceLevel != "fix"
+        focusControl.isEnabled = cfg.enhanceLevel != "fix"
+        updateBudget()
+    }
+
+    private func updateBudget() {
+        let cfg = Config.current.composer
+        let w = Enhancer.words(textView.string)
+        budgetLabel.stringValue = Enhancer.wordBudget(level: cfg.enhanceLevel, inputWords: w)
+            .map { "\(w) → ≤ \($0) words" } ?? "\(w) words, same length"
+    }
+
+    @objc private func presetChanged() {
+        var config = Config.current
+        config.composer.enhancePreset = Enhancer.presets[max(presetControl.selectedSegment, 0)].0
+        config.save()
+        panel.makeFirstResponder(textView)
     }
 
     @objc private func levelChanged() {
         var config = Config.current
-        config.composer.enhanceLevel = Composer.levels[max(levelControl.selectedSegment, 0)].0
+        config.composer.enhanceLevel = Enhancer.levels[max(levelControl.selectedSegment, 0)].0
         config.save()
         syncEnhanceOptions()
         panel.makeFirstResponder(textView)
@@ -873,9 +953,9 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     /// title · [Enhance] · → target ……… hints · spinner
     private func layoutHeader() {
         guard let b = panel.contentView?.bounds else { return }
-        let y = b.height - header + 8
+        let y = b.height - row1 + 8
         target.sizeToFit()
-        let x0 = focusControl.frame.maxX + 10
+        let x0 = enhanceButton.frame.maxX + 10
         let right = b.width - pad - 46
         let avail = right - x0
         let tw = min(target.frame.width, max(avail * 0.55, 80))
@@ -960,6 +1040,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     func textDidChange(_ notification: Notification) {
         placeholder.isHidden = !textView.string.isEmpty
         updateThumbnails()
+        updateBudget()
         textView.scrollRangeToVisible(textView.selectedRange())
     }
 
@@ -1014,8 +1095,12 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
             self.spinner.stopAnimation(nil)
             switch result {
             case .success(let out):
+                let before = Enhancer.words(text)
                 self.replaceUndoably(with: out)
-                self.hint.stringValue = Self.defaultHint
+                self.hint.stringValue = "✦ \(before) → \(Enhancer.words(out)) words   ⌘Z undo"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                    if self?.enhancing == false { self?.hint.stringValue = Self.defaultHint }
+                }
                 if thenSend { self.submit(newline: true) }
             case .failure(let e):
                 self.hint.stringValue = "⚠︎ " + e.localizedDescription
