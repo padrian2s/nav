@@ -704,7 +704,7 @@ struct SettingsView: View {
                         segmented($model.config.composer.enhanceFocus, [("Backend", "backend"), ("UI", "ui"), ("Both", "combined")])
                     }
                 }
-                note("All three can also be switched in the composer's second row. ⌘I enhances, ⌥↵ enhances and sends, ⌘K rewrites the selected text.")
+                note("All three can also be switched in the composer's second row: ⌘1–5 kind, ⌥1–5 size (⌘− / ⌘= one step), ⌘⇧1–3 area. ⌘I enhances, ⌥↵ enhances and sends, ⌘K rewrites the selected text.")
             }
         }
     }

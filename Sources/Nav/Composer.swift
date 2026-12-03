@@ -472,6 +472,30 @@ final class ComposerTextView: NSTextView {
     var onClose: (() -> Void)?
     var onEditSelection: (() -> Void)?
     var onPasteImages: ((NSPasteboard) -> Bool)?   // true = the pasteboard held images and they were inserted
+    var onOption: ((EnhanceKey) -> Void)?
+
+    /// Enhance options from the keyboard: ⌘1–5 kind, ⌥1–5 size (⌘− / ⌘= one step), ⌘⇧1–3 area.
+    enum EnhanceKey { case preset(Int), level(Int), levelStep(Int), focus(Int) }
+    static let digitKeys = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5]
+
+    private func enhanceKey(_ event: NSEvent) -> EnhanceKey? {
+        let mods = event.modifierFlags.intersection([.control, .option, .shift, .command])
+        let code = Int(event.keyCode)
+        if let i = Self.digitKeys.firstIndex(of: code) {
+            switch mods {
+            case .command: return .preset(i)
+            case .option: return .level(i)
+            case [.command, .shift] where i < 3: return .focus(i)
+            default: return nil
+            }
+        }
+        guard mods == .command else { return nil }
+        switch code {
+        case kVK_ANSI_Minus, kVK_ANSI_KeypadMinus: return .levelStep(-1)
+        case kVK_ANSI_Equal, kVK_ANSI_KeypadPlus: return .levelStep(1)
+        default: return nil
+        }
+    }
 
     override func paste(_ sender: Any?) {
         if onPasteImages?(.general) == true { return }
@@ -481,6 +505,7 @@ final class ComposerTextView: NSTextView {
     override func keyDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if Composer.enhanceShortcut.matches(event) { onEnhance?(false); return }
+        if let key = enhanceKey(event) { onOption?(key); return }
         switch Int(event.keyCode) {
         case kVK_Return, kVK_ANSI_KeypadEnter:
             if mods.contains(.shift) { insertNewlineIgnoringFieldEditor(nil); return }
@@ -497,6 +522,7 @@ final class ComposerTextView: NSTextView {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if Composer.enhanceShortcut.matches(event) { onEnhance?(false); return true }
+        if let key = enhanceKey(event) { onOption?(key); return true }
         // ⌘V with an image: the Edit menu's Paste is disabled for a plain-text view, so it never gets there.
         if Int(event.keyCode) == kVK_ANSI_V,
            event.modifierFlags.intersection([.control, .option, .shift, .command]) == .command,
@@ -577,7 +603,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     static var enhanceShortcut: Shortcut {
         Shortcut(Config.current.composer.enhanceShortcut) ?? Shortcut(keyCode: kVK_ANSI_I, modifiers: .command)
     }
-    static var defaultHint: String { "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘K edit selection   ⌘Z undo   ⌘W close" }
+    static var defaultHint: String { "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘K edit selection   ⌘1–5 kind   ⌥1–5 size   ⌘⇧1–3 area   ⌘W close" }
     let pad: CGFloat = 14
     /// Two rows: title, Enhance, target, hints, close; then kind, size, area.
     let header: CGFloat = 56
@@ -650,7 +676,10 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
                                            (focusControl, Composer.focuses, #selector(focusChanged))] {
             control.controlSize = .mini
             control.font = .systemFont(ofSize: 10, weight: .medium)
-            for (i, option) in options.enumerated() { control.setToolTip(option.2, forSegment: i) }
+            for (i, option) in options.enumerated() {
+                let key = control === presetControl ? "⌘\(i + 1)" : control === levelControl ? "⌥\(i + 1)" : "⌘⇧\(i + 1)"
+                control.setToolTip("\(option.2)  (\(key))", forSegment: i)
+            }
             control.target = self
             control.action = action
             control.refusesFirstResponder = true   // keep typing in the text
@@ -727,6 +756,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         textView.onClose = { [weak self] in self?.hide() }
         textView.onEditSelection = { [weak self] in self?.toggleEditBar() }
         textView.onPasteImages = { [weak self] pb in self?.pasteImages(from: pb) ?? false }
+        textView.onOption = { [weak self] key in self?.pick(key) }
 
         scroll.frame = NSRect(x: pad, y: pad - 4, width: b.width - pad * 2, height: b.height - header - pad + 4)
         scroll.autoresizingMask = [.width, .height]
@@ -876,6 +906,32 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         let w = Enhancer.words(textView.string)
         budgetLabel.stringValue = Enhancer.wordBudget(level: cfg.enhanceLevel, inputWords: w)
             .map { "\(w) → ≤ \($0) words" } ?? "\(w) words, same length"
+    }
+
+    /// A keyboard shortcut picked an option: select it as a click would, and say what it is now.
+    private func pick(_ key: ComposerTextView.EnhanceKey) {
+        let control: NSSegmentedControl, index: Int
+        switch key {
+        case .preset(let i): (control, index) = (presetControl, i)
+        case .level(let i): (control, index) = (levelControl, i)
+        case .levelStep(let d): (control, index) = (levelControl, levelControl.selectedSegment + d)
+        case .focus(let i): (control, index) = (focusControl, i)
+        }
+        guard control.isEnabled, (0..<control.segmentCount).contains(index) else { NSSound.beep(); return }
+        control.selectedSegment = index
+        _ = control.target?.perform(control.action, with: control)
+        let names = [Enhancer.presets.map(\.2), Enhancer.levels.map(\.2), Composer.focuses.map(\.2)]
+        let group = control === presetControl ? 0 : control === levelControl ? 1 : 2
+        flashHint("\(control.label(forSegment: index) ?? ""): \(names[group][index])")
+    }
+
+    private func flashHint(_ text: String) {
+        guard !enhancing else { return }
+        hint.stringValue = text
+        let shown = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            if self?.enhancing == false, self?.hint.stringValue == shown { self?.hint.stringValue = Self.defaultHint }
+        }
     }
 
     @objc private func presetChanged() {
