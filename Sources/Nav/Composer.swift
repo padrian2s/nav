@@ -1,9 +1,11 @@
 import AppKit
 import Carbon.HIToolbox
+import UniformTypeIdentifiers
 
 // Prompt composer: a floating input panel over the frontmost iTerm2 window that sends to the active
 // session, with optional AI rewriting (DeepSeek / any OpenAI-compatible API) for Claude Code prompts.
 // ↵ send · ⇧↵ newline · ⌘I enhance (composer.enhanceShortcut) · ⌥↵ enhance + send · ⌘↵ send without Enter
+// ⌘V pastes images too: "[Image #n]" in the text, a thumbnail below it; sent to Claude Code as attachments.
 // ↑/↓ history (per tab) · ⌘W or × hides (so does ⌘⇧Space); esc does nothing here. Resizable; size and offset are remembered.
 
 private let iTermBundleID = TabApp.iTerm.bundleID
@@ -54,6 +56,7 @@ enum Enhancer {
         - Keep the developer's wording, tone, structure, order and length. Do not rephrase sentences that are already correct.
         - Do not add, remove or reinterpret anything: no new details, steps, headings, bullet points or explanations.
         - Leave code, commands, file names, paths, identifiers, URLs, error messages and numbers exactly as written.
+        - Keep image placeholders such as [Image #1] exactly as written, where they are.
         - The result must be in \(lang). If the text is in another language, translate it faithfully, \
         sentence by sentence, without adding anything.
         - No preamble, no comments, no code fences around the whole output.
@@ -73,6 +76,7 @@ enum Enhancer {
         Rules:
         - Preserve the original intent and every concrete detail exactly (file names, paths, commands, \
         error messages, code snippets, constraints, numbers).
+        - Keep image placeholders such as [Image #1] exactly as written, next to the text that refers to them.
         - Do not invent requirements, technologies, files or scope that the request does not state or clearly imply.
         - Start with the goal in one sentence. Then, only if the request implies them, add the key points: \
         what to change, constraints, and how to tell it works.
@@ -104,6 +108,7 @@ enum Enhancer {
         Rules:
         - Preserve the original intent and every concrete detail exactly (file names, paths, commands, \
         error messages, code snippets, constraints, numbers).
+        - Keep image placeholders such as [Image #1] exactly as written, next to the text that refers to them.
         - Never state as fact anything the request does not say: no invented files, APIs, libraries or numbers. \
         Where something is unknown, tell the agent to find it in the codebase first (e.g. "find where X is handled").
         - "Things to consider" are points to check, not new features: do not widen the scope of the request.
@@ -312,6 +317,46 @@ enum ITerm {
         }
         try? p.run()
     }
+
+    private static let sendQueue = DispatchQueue(label: "nav.composer.send")
+
+    /// Text with pasted images, for Claude Code: each image goes through the clipboard and ⌃V, which
+    /// Claude Code attaches as "[Image #n]", the text around them is typed as usual. The clipboard
+    /// is put back afterwards.
+    static func send(_ parts: [ComposerImages.Part], newline: Bool) {
+        sendQueue.async {
+            let saved = DispatchQueue.main.sync { ComposerImages.saveClipboard() }
+            for part in parts {
+                switch part {
+                case .text(let text):
+                    writeAndWait(text.contains("\n") ? "\u{1b}[200~" + text + "\u{1b}[201~" : text, newline: false)
+                case .image(let url):
+                    guard DispatchQueue.main.sync(execute: { ComposerImages.copyToClipboard(url) }) else { continue }
+                    writeAndWait("\u{16}", newline: false)          // ⌃V
+                    Thread.sleep(forTimeInterval: 0.8)              // Claude Code reads the clipboard
+                }
+            }
+            if newline {
+                Thread.sleep(forTimeInterval: 0.3)
+                writeAndWait("", newline: true)
+            }
+            DispatchQueue.main.sync { ComposerImages.restoreClipboard(saved) }
+        }
+    }
+
+    private static func writeAndWait(_ payload: String, newline: Bool) {
+        guard !payload.isEmpty || newline else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", """
+            on run argv
+                tell application id "\(iTermBundleID)" to tell current session of current window to write text (item 1 of argv) newline \(newline ? "YES" : "NO")
+            end run
+            """, payload]
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+    }
 }
 
 // MARK: - Panel
@@ -326,6 +371,12 @@ final class ComposerTextView: NSTextView {
     var onEnhance: ((Bool) -> Void)?      // Bool = send after enhancing
     var onHistory: ((Int) -> Void)?       // -1 older, +1 newer
     var onClose: (() -> Void)?
+    var onPasteImages: ((NSPasteboard) -> Bool)?   // true = the pasteboard held images and they were inserted
+
+    override func paste(_ sender: Any?) {
+        if onPasteImages?(.general) == true { return }
+        super.paste(sender)
+    }
 
     override func keyDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -371,6 +422,8 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     let enhanceButton = NSButton(title: "✦ Enhance", target: nil, action: nil)
     let spinner = NSProgressIndicator()
     let closeButton = NSButton()
+    let thumbs = NSStackView()
+    let thumbHeight: CGFloat = 52
     /// How much the AI rewrites, and what the request is about; saved to the config.
     static let levels = [("low", "Low", "Grammar and spelling only"),
                          ("medium", "Med", "A clear prompt, nothing added"),
@@ -531,6 +584,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         textView.onEnhance = { [weak self] send in self?.enhance(thenSend: send) }
         textView.onHistory = { [weak self] d in self?.navigateHistory(d) }
         textView.onClose = { [weak self] in self?.hide() }
+        textView.onPasteImages = { [weak self] pb in self?.pasteImages(from: pb) ?? false }
 
         scroll.frame = NSRect(x: pad, y: pad - 4, width: b.width - pad * 2, height: b.height - header - pad + 4)
         scroll.autoresizingMask = [.width, .height]
@@ -550,6 +604,14 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         placeholder.frame.origin = NSPoint(x: pad, y: scroll.frame.maxY - placeholder.frame.height - 2)
         placeholder.autoresizingMask = [.minYMargin]
         fx.addSubview(placeholder)
+
+        thumbs.orientation = .horizontal
+        thumbs.spacing = 8
+        thumbs.alignment = .bottom
+        thumbs.frame = NSRect(x: pad, y: pad - 4, width: b.width - pad * 2, height: thumbHeight)
+        thumbs.autoresizingMask = [.width]
+        thumbs.isHidden = true
+        fx.addSubview(thumbs)
     }
 
     var isVisible: Bool { panel.isVisible }
@@ -705,6 +767,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
     func textDidChange(_ notification: Notification) {
         placeholder.isHidden = !textView.string.isEmpty
+        updateThumbnails()
         textView.scrollRangeToVisible(textView.selectedRange())
     }
 
@@ -715,7 +778,13 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
             if newline { ITerm.send("", newline: true) }
             return
         }
-        ITerm.send(text, newline: newline)
+        if ComposerImages.numbers(in: text).isEmpty {
+            ITerm.send(text, newline: newline)
+        } else if let name = session?.name, name.hasSuffix("(claude)") || ClaudeState(title: name) != nil {
+            ITerm.send(ComposerImages.parts(text), newline: newline)      // attached, as [Image #n]
+        } else {
+            ITerm.send(ComposerImages.expand(text), newline: newline)     // a shell: the file paths
+        }
         if state.history.last != text { state.history.append(text) }
         state.historyIndex = state.history.count
         state.draft = ""
@@ -838,5 +907,191 @@ enum EditMenu {
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = edit
         NSApp.mainMenu = main
+    }
+}
+
+// MARK: - Pasted images
+
+/// Images pasted into the composer, saved as files. "[Image #n]" in the text stands for one;
+/// sending puts its path there instead, which Claude Code attaches like a dragged-in file.
+enum ComposerImages {
+    static var files: [Int: URL] = [:]
+    private static var next = 1
+    static let folder = FileManager.default.temporaryDirectory.appendingPathComponent("nav-composer", isDirectory: true)
+    private static let token = try! Regex(#"\[Image #(\d+)\]"#)
+
+    enum Part { case text(String), image(URL) }
+
+    /// The text split at its images.
+    static func parts(_ text: String) -> [Part] {
+        var parts: [Part] = []
+        var rest = text[...]
+        while let m = rest.firstMatch(of: token) {
+            if m.range.lowerBound > rest.startIndex { parts.append(.text(String(rest[..<m.range.lowerBound]))) }
+            let n = Int(rest[m.range].dropFirst(8).dropLast()) ?? 0
+            parts.append(files[n].map(Part.image) ?? .text(String(rest[m.range])))
+            rest = rest[m.range.upperBound...]
+        }
+        if !rest.isEmpty { parts.append(.text(String(rest))) }
+        return parts
+    }
+
+    static func copyToClipboard(_ url: URL) -> Bool {
+        guard let image = NSImage(contentsOf: url), let tiff = image.tiffRepresentation else { return false }
+        let png = (try? Data(contentsOf: url)).flatMap { url.pathExtension.lowercased() == "png" ? $0 : nil }
+            ?? NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.declareTypes([.png, .tiff], owner: nil)
+        if let png { pb.setData(png, forType: .png) }
+        pb.setData(tiff, forType: .tiff)
+        return true
+    }
+
+    static func saveClipboard() -> [[NSPasteboard.PasteboardType: Data]] {
+        (NSPasteboard.general.pasteboardItems ?? []).map { item in
+            Dictionary(uniqueKeysWithValues: item.types.compactMap { t in item.data(forType: t).map { (t, $0) } })
+        }
+    }
+
+    static func restoreClipboard(_ items: [[NSPasteboard.PasteboardType: Data]]) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects(items.map { saved in
+            let item = NSPasteboardItem()
+            for (type, data) in saved { item.setData(data, forType: type) }
+            return item
+        })
+    }
+
+    static func add(_ url: URL) -> String {
+        let n = next
+        next += 1
+        files[n] = url
+        return "[Image #\(n)]"
+    }
+
+    /// Image numbers in the text, in order, each once.
+    static func numbers(in text: String) -> [Int] {
+        var seen = Set<Int>()
+        return text.matches(of: token).compactMap { m in
+            guard let n = Int(text[m.range].dropFirst(8).dropLast()), files[n] != nil, seen.insert(n).inserted else { return nil }
+            return n
+        }
+    }
+
+    static func expand(_ text: String) -> String {
+        text.replacing(token) { m in
+            let n = Int(text[m.range].dropFirst(8).dropLast()) ?? 0
+            return files[n].map { $0.path.contains(" ") ? "'\($0.path)'" : $0.path } ?? String(text[m.range])
+        }
+    }
+
+    /// Image files copied in Finder, or image data (a screenshot, "Copy Image" in a browser) saved as PNG.
+    static func read(_ pb: NSPasteboard) -> [URL] {
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true,
+                                                            .urlReadingContentsConformToTypes: [UTType.image.identifier]]
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: options) as? [URL], !urls.isEmpty { return urls }
+        guard pb.string(forType: .string) == nil else { return [] }   // text with a picture attached: paste the text
+        var png = pb.data(forType: .png)
+        if png == nil, let image = NSImage(pasteboard: pb), let tiff = image.tiffRepresentation {
+            png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])
+        }
+        guard let png else { return [] }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let stamp = Int(Date().timeIntervalSince1970 * 1000)
+        let url = folder.appendingPathComponent("image-\(stamp).png")
+        return (try? png.write(to: url)) != nil ? [url] : []
+    }
+}
+
+/// A pasted image under the text: thumbnail, its number, and × to take it out of the prompt.
+final class ComposerThumb: NSView {
+    init(number: Int, url: URL, height: CGFloat, onRemove: @escaping () -> Void) {
+        let image = NSImage(contentsOf: url)
+        let ratio = image.map { $0.size.height > 0 ? $0.size.width / $0.size.height : 1 } ?? 1
+        let width = min(max(height * ratio, height * 0.75), height * 2.2)
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        widthAnchor.constraint(equalToConstant: width).isActive = true
+        heightAnchor.constraint(equalToConstant: height).isActive = true
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        layer?.masksToBounds = true
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.separatorColor.cgColor
+        toolTip = "[Image #\(number)]\n\(url.path)"
+
+        let view = NSImageView(frame: bounds)
+        view.image = image
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.autoresizingMask = [.width, .height]
+        addSubview(view)
+
+        let label = NSTextField(labelWithString: " #\(number) ")
+        label.font = .systemFont(ofSize: 9.5, weight: .bold)
+        label.textColor = .white
+        label.drawsBackground = true
+        label.backgroundColor = NSColor.black.withAlphaComponent(0.55)
+        label.sizeToFit()
+        label.frame.origin = NSPoint(x: 3, y: 3)
+        addSubview(label)
+
+        let remove = ActionButton(symbol: "xmark.circle.fill", action: onRemove)
+        remove.frame = NSRect(x: width - 18, y: height - 18, width: 16, height: 16)
+        addSubview(remove)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+final class ActionButton: NSButton {
+    private let handler: () -> Void
+    init(symbol: String, action: @escaping () -> Void) {
+        handler = action
+        super.init(frame: .zero)
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Remove")
+        contentTintColor = .white
+        isBordered = false
+        imagePosition = .imageOnly
+        target = self
+        self.action = #selector(run)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    @objc private func run() { handler() }
+}
+
+extension Composer {
+    func pasteImages(from pb: NSPasteboard) -> Bool {
+        let urls = ComposerImages.read(pb)
+        guard !urls.isEmpty else { return false }
+        let tokens = urls.map(ComposerImages.add).joined(separator: " ")
+        textView.insertText(tokens + " ", replacementRange: textView.selectedRange())
+        return true
+    }
+
+    /// Thumbnails of the images still in the text; the text area makes room for them.
+    func updateThumbnails() {
+        let numbers = ComposerImages.numbers(in: textView.string)
+        thumbs.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for n in numbers {
+            guard let url = ComposerImages.files[n] else { continue }
+            thumbs.addArrangedSubview(ComposerThumb(number: n, url: url, height: thumbHeight) { [weak self] in
+                self?.removeImage(n)
+            })
+        }
+        let show = !numbers.isEmpty
+        guard show == thumbs.isHidden, let b = panel.contentView?.bounds else { return }
+        thumbs.isHidden = !show
+        let bottom = pad - 4 + (show ? thumbHeight + 8 : 0)
+        scroll.frame = NSRect(x: pad, y: bottom, width: b.width - pad * 2, height: b.height - header - bottom)
+    }
+
+    private func removeImage(_ n: Int) {
+        let text = textView.string as NSString
+        let range = text.range(of: "[Image #\(n)] ")
+        let found = range.location != NSNotFound ? range : text.range(of: "[Image #\(n)]")
+        guard found.location != NSNotFound, textView.shouldChangeText(in: found, replacementString: "") else { return }
+        textView.replaceCharacters(in: found, with: "")
+        textView.didChangeText()
     }
 }
