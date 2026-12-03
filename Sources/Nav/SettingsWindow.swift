@@ -706,6 +706,31 @@ struct SettingsView: View {
                 }
                 note("All three can also be switched in the composer's second row: ⌘1–5 kind, ⌥1–5 size (⌘− / ⌘= one step), ⌘⇧1–3 area. ⌘I enhances, ⌥↵ enhances and sends, ⌘K rewrites the selected text.")
             }
+            VStack(alignment: .leading, spacing: 8) {
+                header("SIZE")
+                card {
+                    row {
+                        described("Buttons", "The header: kind, size and area buttons, hints.")
+                    } trailing: {
+                        stepper(model.config.composer.uiScale == 1 ? "Default"
+                                : "\(Int((model.config.composer.uiScale * 100).rounded()))%") { step in
+                            let now = model.config.composer.uiScale
+                            model.config.composer.uiScale = step == 0 ? 1 : min(max((now * 10 + Double(step)).rounded() / 10, 0.8), 2)
+                        }
+                    }
+                    separator
+                    row {
+                        described("Text", "The prompt you write. Default follows the iTerm2 profile's font.")
+                    } trailing: {
+                        stepper(model.config.composer.textSize == 0 ? "As in iTerm2"
+                                : "\(Int(model.config.composer.textSize)) pt") { step in
+                            let now = model.config.composer.textSize == 0 ? 14 : model.config.composer.textSize
+                            model.config.composer.textSize = step == 0 ? 0 : min(max(now + Double(step), 9), 40)
+                        }
+                    }
+                }
+                note("In the composer: ⌘⇧= / ⌘⇧− buttons (⌘⇧0 default), ⌘⌥= / ⌘⌥− text (⌘⌥0 as in iTerm2).")
+            }
         }
     }
 
@@ -935,6 +960,16 @@ struct SettingsView: View {
     private func note(_ text: String) -> some View {
         Text(text).font(.system(size: 12)).foregroundStyle(t.sec).lineSpacing(2)
             .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
+    }
+
+    /// − value + , and a reset when it isn't the default.
+    private func stepper(_ value: String, _ change: @escaping (Int) -> Void) -> some View {
+        HStack(spacing: 8) {
+            pill("−") { change(-1) }
+            Text(value).font(.system(size: 12.5).monospacedDigit()).foregroundStyle(t.fg).frame(minWidth: 84)
+            pill("+") { change(1) }
+            pill("Reset") { change(0) }
+        }
     }
 
     private func pill(_ title: String, _ action: @escaping () -> Void) -> some View {

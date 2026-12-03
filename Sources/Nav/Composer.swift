@@ -475,6 +475,21 @@ final class ComposerTextView: NSTextView {
     var onEditSelection: (() -> Void)?
     var onPasteImages: ((NSPasteboard) -> Bool)?   // true = the pasteboard held images and they were inserted
     var onOption: ((EnhanceKey) -> Void)?
+    /// ⌘⌥= / ⌘⌥− / ⌘⌥0: text size; ⌘⇧= / ⌘⇧− / ⌘⇧0: buttons. 0 = back to the default.
+    var onZoom: ((_ buttons: Bool, _ step: Int) -> Void)?
+
+    private func zoomKey(_ event: NSEvent) -> (Bool, Int)? {
+        let mods = event.modifierFlags.intersection([.control, .option, .shift, .command])
+        guard mods == [.command, .option] || mods == [.command, .shift] else { return nil }
+        let step: Int
+        switch Int(event.keyCode) {
+        case kVK_ANSI_Equal, kVK_ANSI_KeypadPlus: step = 1
+        case kVK_ANSI_Minus, kVK_ANSI_KeypadMinus: step = -1
+        case kVK_ANSI_0: step = 0
+        default: return nil
+        }
+        return (mods.contains(.shift), step)
+    }
 
     /// Enhance options from the keyboard: ⌘1–5 kind, ⌥1–5 size (⌘− / ⌘= one step), ⌘⇧1–3 area.
     enum EnhanceKey { case preset(Int), level(Int), levelStep(Int), focus(Int) }
@@ -508,6 +523,7 @@ final class ComposerTextView: NSTextView {
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if Composer.enhanceShortcut.matches(event) { onEnhance?(false); return }
         if let key = enhanceKey(event) { onOption?(key); return }
+        if let (buttons, step) = zoomKey(event) { onZoom?(buttons, step); return }
         switch Int(event.keyCode) {
         case kVK_Return, kVK_ANSI_KeypadEnter:
             if mods.contains(.shift) { insertNewlineIgnoringFieldEditor(nil); return }
@@ -525,6 +541,7 @@ final class ComposerTextView: NSTextView {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if Composer.enhanceShortcut.matches(event) { onEnhance?(false); return true }
         if let key = enhanceKey(event) { onOption?(key); return true }
+        if let (buttons, step) = zoomKey(event) { onZoom?(buttons, step); return true }
         // ⌘V with an image: the Edit menu's Paste is disabled for a plain-text view, so it never gets there.
         if Int(event.keyCode) == kVK_ANSI_V,
            event.modifierFlags.intersection([.control, .option, .shift, .command]) == .command,
@@ -611,8 +628,10 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     static var defaultHint: String { "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘K edit selection   ⌘W close" }
     let pad: CGFloat = 14
     /// Two rows: title, Enhance, target, hints, close; then kind, size, area.
-    let header: CGFloat = 56
-    let row1: CGFloat = 30
+    var scale: CGFloat = 1
+    var row1: CGFloat { round(30 * scale) }
+    var header: CGFloat { row1 + round(26 * scale) }
+    var lastTermFont: ITerm.TermFont?
     let defaults = UserDefaults.standard
 
     // Persisted geometry: size + offset of panel's bottom-center from iTerm window's bottom-center.
@@ -684,11 +703,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
             for (i, option) in options.enumerated() {
                 let key = control === presetControl ? "⌘\(i + 1)" : control === levelControl ? "⌥\(i + 1)" : "⌘⇧\(i + 1)"
                 control.setToolTip("\(option.2)  (\(key))", forSegment: i)
-                // The shortcut is on the button: "Spec ⌘1", the key smaller and dimmer.
-                let image = Self.segmentImage(option.1, key)
                 control.setLabel("", forSegment: i)
-                control.setImage(image, forSegment: i)
-                control.setWidth(image.size.width + 10, forSegment: i)
             }
             control.target = self
             control.action = action
@@ -767,6 +782,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         textView.onEditSelection = { [weak self] in self?.toggleEditBar() }
         textView.onPasteImages = { [weak self] pb in self?.pasteImages(from: pb) ?? false }
         textView.onOption = { [weak self] key in self?.pick(key) }
+        textView.onZoom = { [weak self] buttons, step in self?.zoom(buttons: buttons, step: step) }
 
         scroll.frame = NSRect(x: pad, y: pad - 4, width: b.width - pad * 2, height: b.height - header - pad + 4)
         scroll.autoresizingMask = [.width, .height]
@@ -826,6 +842,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         cancel.autoresizingMask = [.minXMargin]
         editBar.addSubview(cancel)
         fx.addSubview(editBar)
+        applyScale()
     }
 
     // MARK: Edit selection (⌘K)
@@ -921,11 +938,86 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         layoutHeader()
     }
 
+    // MARK: Size of the buttons and the text
+
+    /// ⌘⇧= / ⌘⇧− / ⌘⇧0 (buttons) and ⌘⌥= / ⌘⌥− / ⌘⌥0 (text), saved to the config.
+    func zoom(buttons: Bool, step: Int) {
+        var config = Config.current
+        if buttons {
+            let now = config.composer.uiScale
+            config.composer.uiScale = step == 0 ? 1 : min(max((now * 10 + Double(step)).rounded() / 10, 0.8), 2)
+            config.save()
+            applyScale()
+            flashHint("Buttons \(Int((config.composer.uiScale * 100).rounded()))%   ⌘⇧= bigger  ⌘⇧− smaller  ⌘⇧0 default")
+        } else {
+            let now = config.composer.textSize > 0 ? config.composer.textSize : Double(textView.font?.pointSize ?? 14)
+            config.composer.textSize = step == 0 ? 0 : min(max(now + Double(step), 9), 40)
+            config.save()
+            applyTermFont(lastTermFont)
+            let pt = Int(textView.font?.pointSize ?? 14)
+            flashHint("Text \(pt) pt\(step == 0 ? " (as in iTerm2)" : "")   ⌘⌥= bigger  ⌘⌥− smaller  ⌘⌥0 as in iTerm2")
+        }
+    }
+
+    /// Lays out the header at the configured size: fonts, controls, both rows, and the text under them.
+    func applyScale() {
+        scale = CGFloat(min(max(Config.current.composer.uiScale, 0.8), 2))
+        guard let b = panel.contentView?.bounds else { return }
+        closeEditBar()
+        func centered(_ v: NSView, x: CGFloat, rowTop: CGFloat, rowHeight: CGFloat) {
+            v.frame.origin = NSPoint(x: x, y: b.height - rowTop - rowHeight + (rowHeight - v.frame.height) / 2)
+        }
+        title.font = .systemFont(ofSize: 11 * scale, weight: .semibold)
+        title.sizeToFit()
+        centered(title, x: pad, rowTop: 0, rowHeight: row1)
+        enhanceButton.controlSize = scale >= 1.3 ? .regular : .small
+        enhanceButton.attributedTitle = NSAttributedString(string: enhanceButton.title, attributes: [
+            .font: NSFont.systemFont(ofSize: 10.5 * scale, weight: .semibold), .foregroundColor: NSColor.labelColor])
+        enhanceButton.sizeToFit()
+        centered(enhanceButton, x: title.frame.maxX + 8 * scale, rowTop: 0, rowHeight: row1)
+
+        let icon = 16 * scale
+        closeButton.imageScaling = .scaleProportionallyUpOrDown
+        closeButton.frame.size = NSSize(width: icon, height: icon)
+        centered(closeButton, x: b.width - pad - icon, rowTop: 0, rowHeight: row1)
+        spinner.controlSize = scale >= 1.3 ? .regular : .small
+        spinner.frame.size = NSSize(width: icon, height: icon)
+        centered(spinner, x: closeButton.frame.minX - 8 - icon, rowTop: 0, rowHeight: row1)
+
+        for f in [target, hint] { f.font = .systemFont(ofSize: 10.5 * scale, weight: .medium) }
+        budgetLabel.font = .monospacedDigitSystemFont(ofSize: 10 * scale, weight: .medium)
+
+        var x = pad
+        let groups: [(NSSegmentedControl, [String], (Int) -> String)] = [
+            (presetControl, Enhancer.presets.map(\.1), { "⌘\($0 + 1)" }),
+            (levelControl, Enhancer.levels.map(\.1), { "⌥\($0 + 1)" }),
+            (focusControl, Composer.focuses.map(\.1), { "⌘⇧\($0 + 1)" }),
+        ]
+        for (control, names, key) in groups {
+            control.controlSize = scale < 1.15 ? .mini : scale < 1.45 ? .small : .regular
+            for (i, name) in names.enumerated() {
+                // The shortcut is on the button: "Spec ⌘1", the key smaller and dimmer.
+                let image = Self.segmentImage(name, key(i), scale: scale)
+                control.setImage(image, forSegment: i)
+                control.setWidth(image.size.width + 10 * scale, forSegment: i)
+            }
+            control.sizeToFit()
+            centered(control, x: x, rowTop: row1, rowHeight: header - row1)
+            x = control.frame.maxX + 10 * scale
+        }
+
+        editBar.frame = NSRect(x: pad, y: b.height - header - 34, width: b.width - pad * 2, height: 30)
+        let bottom = pad - 4 + (thumbs.isHidden ? 0 : thumbHeight + 8)
+        scroll.frame = NSRect(x: pad, y: bottom, width: b.width - pad * 2, height: b.height - header - bottom)
+        placeholder.frame.origin = NSPoint(x: pad, y: scroll.frame.maxY - placeholder.frame.height - 2)
+        layoutHeader()
+    }
+
     /// A segment's face: its name, then its shortcut in a smaller, dimmer font. Drawn when shown,
     /// so the colors follow light and dark mode.
-    static func segmentImage(_ name: String, _ key: String) -> NSImage {
-        let nameAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 10, weight: .medium)]
-        let keyAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 8.5, weight: .medium)]
+    static func segmentImage(_ name: String, _ key: String, scale: CGFloat = 1) -> NSImage {
+        let nameAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 10 * scale, weight: .medium)]
+        let keyAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 8.5 * scale, weight: .medium)]
         let n = (name as NSString).size(withAttributes: nameAttrs), k = (key as NSString).size(withAttributes: keyAttrs)
         let size = NSSize(width: ceil(n.width + 4 + k.width), height: ceil(n.height))
         let image = NSImage(size: size, flipped: false) { _ in
@@ -989,6 +1081,8 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
     func show() {
         syncEnhanceOptions()
+        if CGFloat(Config.current.composer.uiScale) != scale { applyScale() }
+        if session != nil { applyTermFont(lastTermFont) }   // the text size may have changed in Settings
         guard let frame = ITerm.frontWindowFrame() else { NSSound.beep(); return }
         place(over: frame)
         panel.orderFrontRegardless()
@@ -1041,23 +1135,27 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     /// title · [Enhance] · → target ……… hints · spinner
     private func layoutHeader() {
         guard let b = panel.contentView?.bounds else { return }
-        let y = b.height - row1 + 8
+        let lh = ceil(13 * scale + 2)
+        let y = b.height - row1 + (row1 - lh) / 2
         target.sizeToFit()
-        let x0 = enhanceButton.frame.maxX + 10
-        let right = b.width - pad - 46
+        let x0 = enhanceButton.frame.maxX + 10 * scale
+        let right = spinner.frame.minX - 6
         let avail = right - x0
         let tw = min(target.frame.width, max(avail * 0.45, 80))
-        target.frame = NSRect(x: x0, y: y, width: tw, height: 14)
+        target.frame = NSRect(x: x0, y: y, width: tw, height: lh)
         budgetLabel.sizeToFit()
-        budgetLabel.frame = NSRect(x: x0 + tw + 12, y: y, width: budgetLabel.frame.width, height: 14)
+        budgetLabel.frame = NSRect(x: x0 + tw + 12, y: y, width: budgetLabel.frame.width, height: lh)
         let hx = budgetLabel.frame.maxX + 12
-        hint.frame = NSRect(x: hx, y: y, width: max(right - hx, 0), height: 14)
+        hint.frame = NSRect(x: hx, y: y, width: max(right - hx, 0), height: lh)
         hint.isHidden = hint.frame.width < 60
     }
 
     /// Match iTerm2's font, size, and cell spacing.
     func applyTermFont(_ tf: ITerm.TermFont?) {
-        let font = tf?.font ?? NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+        lastTermFont = tf
+        var font = tf?.font ?? NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+        let size = Config.current.composer.textSize
+        if size > 0 { font = NSFont(descriptor: font.fontDescriptor, size: size) ?? font }
         let advance = font.maximumAdvancement.width
         let kern = advance * ((tf?.hSpacing ?? 1) - 1)
         let para = NSMutableParagraphStyle()
