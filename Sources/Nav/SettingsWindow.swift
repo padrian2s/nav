@@ -59,6 +59,9 @@ final class SettingsModel: ObservableObject {
             UserDefaults.standard.set(pane.rawValue, forKey: "settingsPane")
         }
     }
+    /// Prompt Composer pane: the API key shown in clear, and the last "Test key" result.
+    @Published var showAPIKey = false
+    @Published var keyTest = ""
     /// Border opacity in the preview, so the fade can be replayed.
     @Published var previewOpacity: Double?
     private var playGeneration = 0
@@ -259,13 +262,14 @@ final class SettingsWindowController {
 }
 
 enum SettingsPane: String, CaseIterable {
-    case general, windows, dock, shortcuts, border
+    case general, windows, dock, composer, shortcuts, border
 
     var title: String {
         switch self {
         case .general: "General"
         case .windows: "Windows view"
         case .dock: "Dock"
+        case .composer: "Prompt Composer"
         case .shortcuts: "Shortcuts"
         case .border: "Popup border"
         }
@@ -276,6 +280,7 @@ enum SettingsPane: String, CaseIterable {
         case .general: "Startup, the macOS Dock and remote desktops."
         case .windows: "The window switcher with live previews."
         case .dock: "The Dock that pops up next to the cursor."
+        case .composer: "Writing prompts for Claude Code in iTerm2, with AI rewriting."
         case .shortcuts: "Global shortcuts and the four app keys."
         case .border: "The line around the ⌘⇧E popup."
         }
@@ -286,6 +291,7 @@ enum SettingsPane: String, CaseIterable {
         switch self {
         case .windows: config.shortcut(.windows)?.label ?? ""
         case .dock: config.shortcut(.dock)?.label ?? ""
+        case .composer: config.shortcut(.composer)?.label ?? ""
         default: ""
         }
     }
@@ -414,6 +420,7 @@ struct SettingsView: View {
         case .general: general
         case .windows: windowsPane
         case .dock: dockPane
+        case .composer: composerPane
         case .shortcuts: shortcutsPane
         case .border: borderPane
         }
@@ -623,6 +630,81 @@ struct SettingsView: View {
             .strokeBorder(selected ? SettingsTheme.accent : t.cardRing, lineWidth: selected ? 2 : 0.5))
         .contentShape(Rectangle())
         .onTapGesture { model.config.dockPosition = placement.rawValue }
+    }
+
+    private var composerPane: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 8) {
+                header("AI PROVIDER")
+                card {
+                    row(vertical: 11) {
+                        described("API key", "Empty uses $DEEPSEEK_API_KEY.")
+                    } trailing: {
+                        HStack(spacing: 6) {
+                            Group {
+                                if model.showAPIKey { TextField("sk-…", text: $model.config.composer.apiKey) }
+                                else { SecureField("sk-…", text: $model.config.composer.apiKey) }
+                            }
+                            .textFieldStyle(.roundedBorder).font(.system(size: 12.5, design: .monospaced)).frame(width: 250)
+                            Image(systemName: model.showAPIKey ? "eye.slash" : "eye")
+                                .foregroundStyle(t.sec).frame(width: 22, height: 22).contentShape(Rectangle())
+                                .onTapGesture { model.showAPIKey.toggle() }
+                                .help(model.showAPIKey ? "Hide the key" : "Show the key")
+                        }
+                    }
+                    separator
+                    row(vertical: 11) { Text("Model").font(.system(size: 13.5)) } trailing: {
+                        textField($model.config.composer.model, "deepseek-chat")
+                    }
+                    separator
+                    row(vertical: 11) {
+                        described("Base URL", "Any OpenAI-compatible API; empty is DeepSeek.")
+                    } trailing: { textField($model.config.composer.baseURL, "https://api.deepseek.com") }
+                    separator
+                    row(vertical: 11) { Text("Write prompts in").font(.system(size: 13.5)) } trailing: {
+                        textField($model.config.composer.outputLanguage, "English")
+                    }
+                    separator
+                    row(vertical: 11) {
+                        Text(model.keyTest.isEmpty ? "Check that the key and model work." : model.keyTest)
+                            .font(.system(size: 12.5)).foregroundStyle(model.keyTest.hasPrefix("⚠︎") ? .orange : t.sec)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } trailing: {
+                        pill("Test key") {
+                            model.keyTest = "Testing…"
+                            Enhancer.test { result in
+                                switch result {
+                                case .success: model.keyTest = "✓ Works."
+                                case .failure(let e): model.keyTest = "⚠︎ " + e.localizedDescription
+                                }
+                            }
+                        }
+                    }
+                }
+                note("Get a DeepSeek key at platform.deepseek.com → API keys. It is saved in ~/.config/nav/config.json. Without a key the composer still sends; only ✦ Enhance and ⌘K need it.")
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                header("ENHANCE")
+                card {
+                    row {
+                        described("How much to change", "Low fixes grammar only; Verbose writes a full brief.")
+                    } trailing: {
+                        segmented($model.config.composer.enhanceLevel, [("Low", "low"), ("Med", "medium"), ("Verbose", "verbose")])
+                    }
+                    separator
+                    row {
+                        described("Area", "The vocabulary and checks Med and Verbose use.")
+                    } trailing: {
+                        segmented($model.config.composer.enhanceFocus, [("Backend", "backend"), ("UI", "ui"), ("Both", "combined")])
+                    }
+                }
+                note("Both can also be switched in the composer's header. ⌘I enhances, ⌥↵ enhances and sends, ⌘K rewrites the selected text.")
+            }
+        }
+    }
+
+    private func textField(_ text: Binding<String>, _ placeholder: String) -> some View {
+        TextField(placeholder, text: text).textFieldStyle(.roundedBorder).font(.system(size: 12.5)).frame(width: 250)
     }
 
     private var shortcutsPane: some View {

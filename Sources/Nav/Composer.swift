@@ -199,6 +199,11 @@ enum Enhancer {
         complete(system: system, user: user, temperature: 0.3, completion: completion)
     }
 
+    /// A tiny request, to check the key, URL and model from Settings.
+    static func test(completion: @escaping (Result<String, Error>) -> Void) {
+        complete(system: "Reply with the single word OK.", user: "ping", temperature: 0, completion: completion)
+    }
+
     private static func complete(system: String, user: String, temperature: Double,
                                  completion: @escaping (Result<String, Error>) -> Void) {
         let cfg = Config.current.composer
