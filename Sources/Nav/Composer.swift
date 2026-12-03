@@ -30,21 +30,128 @@ enum Enhancer {
     static func systemPrompt(_ cfg: Config.ComposerConfig) -> String {
         if !cfg.systemPrompt.isEmpty { return cfg.systemPrompt }
         let lang = cfg.outputLanguage.isEmpty ? "English" : cfg.outputLanguage
-        return """
-        You rewrite a developer's rough request into a clear, expressive prompt for Claude Code, \
+        switch cfg.enhanceLevel {
+        case "low": return lowPrompt(lang)
+        case "verbose": return verbosePrompt(lang, focus: cfg.enhanceFocus)
+        default: return mediumPrompt(lang, focus: cfg.enhanceFocus)
+        }
+    }
+
+    static func temperature(_ cfg: Config.ComposerConfig) -> Double {
+        switch cfg.enhanceLevel {
+        case "low": 0.1
+        case "verbose": 0.4
+        default: 0.3
+        }
+    }
+
+    /// Low: a copy edit. Same words, same length, same structure.
+    private static func lowPrompt(_ lang: String) -> String {
+        """
+        You are a copy editor for a developer's message to Claude Code, an AI coding agent.
+
+        Fix only spelling, grammar, punctuation, capitalization and obvious typos.
+        - Keep the developer's wording, tone, structure, order and length. Do not rephrase sentences that are already correct.
+        - Do not add, remove or reinterpret anything: no new details, steps, headings, bullet points or explanations.
+        - Leave code, commands, file names, paths, identifiers, URLs, error messages and numbers exactly as written.
+        - The result must be in \(lang). If the text is in another language, translate it faithfully, \
+        sentence by sentence, without adding anything.
+        - No preamble, no comments, no code fences around the whole output.
+
+        Output only the corrected text.
+        """
+    }
+
+    /// Medium: a clear, well-structured prompt that says what the request says, and nothing more.
+    private static func mediumPrompt(_ lang: String, focus: String) -> String {
+        """
+        You rewrite a developer's rough request into a clear prompt for Claude Code, \
         an autonomous AI coding agent working inside the developer's repository.
+
+        Area of the request: \(focusName(focus)).
 
         Rules:
         - Preserve the original intent and every concrete detail exactly (file names, paths, commands, \
         error messages, code snippets, constraints, numbers).
         - Do not invent requirements, technologies, files or scope that the request does not state or clearly imply.
-        - Make the goal explicit up front. Add context, constraints and acceptance criteria only when the request implies them.
-        - For longer requests use a short structure (goal, then bullet points). Short requests stay short.
+        - Start with the goal in one sentence. Then, only if the request implies them, add the key points: \
+        what to change, constraints, and how to tell it works.
+        - Use the vocabulary of the area: \(focusTerms(focus)).
+        - Short requests stay short (a few sentences). Longer ones get a goal line plus a few bullet points.
         - No preamble, no greetings, no explanations, no questions back. Do not wrap the whole output in code fences.
         - Write in \(lang).
 
         Output only the rewritten prompt.
         """
+    }
+
+    /// Verbose: an extended brief, with the checks an expert in the area would ask for.
+    private static func verbosePrompt(_ lang: String, focus: String) -> String {
+        """
+        You turn a developer's rough request into a thorough, well-structured brief for Claude Code, \
+        an autonomous AI coding agent working inside the developer's repository.
+
+        Area of the request: \(focusName(focus)).
+
+        Write these sections, as short Markdown headings, and leave out any that would be empty:
+        ## Goal: what to achieve and why, in one or two sentences.
+        ## Context: what the request says about the current state, the problem or the files involved.
+        ## Requirements: concrete, numbered changes the agent must make.
+        ## Constraints: what must not change, conventions to follow, things to avoid.
+        ## Things to consider: \(focusChecklist(focus)) Keep only the points that matter for this request.
+        ## Done when: verifiable acceptance criteria, and how to verify them (\(focusVerification(focus))).
+
+        Rules:
+        - Preserve the original intent and every concrete detail exactly (file names, paths, commands, \
+        error messages, code snippets, constraints, numbers).
+        - Never state as fact anything the request does not say: no invented files, APIs, libraries or numbers. \
+        Where something is unknown, tell the agent to find it in the codebase first (e.g. "find where X is handled").
+        - "Things to consider" are points to check, not new features: do not widen the scope of the request.
+        - Ask the agent to read the relevant code before changing it, and to match the existing patterns.
+        - No preamble, no greetings, no closing remarks, no questions back. Do not wrap the whole output in code fences.
+        - Write in \(lang).
+
+        Output only the brief.
+        """
+    }
+
+    private static func focusName(_ focus: String) -> String {
+        switch focus {
+        case "backend": "backend (server, APIs, data, infrastructure)"
+        case "ui": "UI / frontend (screens, components, interaction, visual design)"
+        default: "full stack (backend and UI together)"
+        }
+    }
+
+    private static func focusTerms(_ focus: String) -> String {
+        switch focus {
+        case "backend": "endpoints, data models, persistence, validation, errors, performance"
+        case "ui": "screens, components, layout, states, interaction, accessibility"
+        default: "the UI flow, the API between UI and backend, and the data behind it"
+        }
+    }
+
+    private static func focusChecklist(_ focus: String) -> String {
+        let backend = "API contract and backward compatibility; data model and migrations; input validation; " +
+            "error handling and failure modes; transactions and concurrency; performance (queries, N+1, caching); " +
+            "security (authorization, secrets, injection); logging and observability; unit and integration tests."
+        let ui = "layout and visual hierarchy; consistency with the existing components and design tokens; " +
+            "every state (empty, loading, error, long content, many items); responsive sizes; keyboard use and focus; " +
+            "accessibility (labels, contrast); motion; light and dark mode where the app has them."
+        switch focus {
+        case "backend": return backend
+        case "ui": return ui
+        default: return "Backend: \(backend) UI: \(ui) End to end: the data the UI needs from the API, " +
+            "loading and error paths across the boundary, and keeping both sides in sync."
+        }
+    }
+
+    private static func focusVerification(_ focus: String) -> String {
+        switch focus {
+        case "backend": "tests to add or run, requests to try, expected responses and data"
+        case "ui": "run the app, look at the screen in each state, take a screenshot"
+        default: "backend tests plus running the app through the whole flow"
+        }
     }
 
     static func enhance(_ text: String, completion: @escaping (Result<String, Error>) -> Void) {
@@ -62,7 +169,7 @@ enum Enhancer {
         req.httpBody = try? JSONEncoder().encode(Req(
             model: cfg.model.isEmpty ? "deepseek-chat" : cfg.model,
             messages: [Msg(role: "system", content: systemPrompt(cfg)), Msg(role: "user", content: text)],
-            temperature: 0.3))
+            temperature: temperature(cfg)))
 
         URLSession.shared.dataTask(with: req) { data, resp, err in
             let result: Result<String, Error>
@@ -258,6 +365,15 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     let placeholder = NSTextField(labelWithString: "Describe what you want… \(Composer.enhanceShortcut.label) to enhance with AI")
     let enhanceButton = NSButton(title: "✦ Enhance", target: nil, action: nil)
     let spinner = NSProgressIndicator()
+    /// How much the AI rewrites, and what the request is about; saved to the config.
+    static let levels = [("low", "Low", "Grammar and spelling only"),
+                         ("medium", "Med", "A clear prompt, nothing added"),
+                         ("verbose", "Verbose", "An extended brief: requirements, things to consider, done when")]
+    static let focuses = [("backend", "Backend", "Server, APIs, data"),
+                          ("ui", "UI", "Screens, components, interaction"),
+                          ("combined", "Both", "Backend and UI together")]
+    let levelControl = NSSegmentedControl(labels: Composer.levels.map(\.1), trackingMode: .selectOne, target: nil, action: nil)
+    let focusControl = NSSegmentedControl(labels: Composer.focuses.map(\.1), trackingMode: .selectOne, target: nil, action: nil)
     /// Per-tab state, keyed by iTerm2 session id.
     struct TabState { var text = ""; var history: [String] = []; var historyIndex = 0; var draft = "" }
     var tabs: [String: TabState] = [:]
@@ -334,6 +450,22 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         enhanceButton.autoresizingMask = [.minYMargin]
         fx.addSubview(enhanceButton)
 
+        var x = enhanceButton.frame.maxX + 8
+        for (control, options, action) in [(levelControl, Composer.levels, #selector(levelChanged)),
+                                           (focusControl, Composer.focuses, #selector(focusChanged))] {
+            control.controlSize = .mini
+            control.font = .systemFont(ofSize: 10, weight: .medium)
+            for (i, option) in options.enumerated() { control.setToolTip(option.2, forSegment: i) }
+            control.target = self
+            control.action = action
+            control.sizeToFit()
+            control.frame.origin = NSPoint(x: x, y: b.height - header + 6)
+            control.autoresizingMask = [.minYMargin]
+            fx.addSubview(control)
+            x = control.frame.maxX + 6
+        }
+        syncEnhanceOptions()
+
         target.font = .systemFont(ofSize: 10.5, weight: .medium)
         target.textColor = .controlAccentColor
         target.lineBreakMode = .byTruncatingMiddle
@@ -404,7 +536,28 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
     func toggle() { isVisible ? hide() : show() }
 
+    private func syncEnhanceOptions() {
+        let cfg = Config.current.composer
+        levelControl.selectedSegment = Composer.levels.firstIndex { $0.0 == cfg.enhanceLevel } ?? 1
+        focusControl.selectedSegment = Composer.focuses.firstIndex { $0.0 == cfg.enhanceFocus } ?? 2
+        focusControl.isEnabled = cfg.enhanceLevel != "low"   // grammar fixes don't depend on the area
+    }
+
+    @objc private func levelChanged() {
+        var config = Config.current
+        config.composer.enhanceLevel = Composer.levels[max(levelControl.selectedSegment, 0)].0
+        config.save()
+        syncEnhanceOptions()
+    }
+
+    @objc private func focusChanged() {
+        var config = Config.current
+        config.composer.enhanceFocus = Composer.focuses[max(focusControl.selectedSegment, 0)].0
+        config.save()
+    }
+
     func show() {
+        syncEnhanceOptions()
         guard let frame = ITerm.frontWindowFrame() else { NSSound.beep(); return }
         place(over: frame)
         panel.orderFrontRegardless()
@@ -458,7 +611,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         guard let b = panel.contentView?.bounds else { return }
         let y = b.height - header + 8
         target.sizeToFit()
-        let x0 = enhanceButton.frame.maxX + 10
+        let x0 = focusControl.frame.maxX + 10
         let right = b.width - pad - 22
         let avail = right - x0
         let tw = min(target.frame.width, max(avail * 0.55, 80))

@@ -85,6 +85,10 @@ struct Config: Codable {
         var systemPrompt = ""
         /// Key inside the composer that rewrites the text with AI.
         var enhanceShortcut = "cmd+i"
+        /// How much the rewrite changes: "low" (grammar only), "medium" or "verbose" (extended).
+        var enhanceLevel = "medium"
+        /// What the request is about: "backend", "ui" or "combined".
+        var enhanceFocus = "combined"
 
         init() {}
 
@@ -97,6 +101,8 @@ struct Config: Codable {
             outputLanguage = try c.decodeIfPresent(String.self, forKey: .outputLanguage) ?? d.outputLanguage
             systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? d.systemPrompt
             enhanceShortcut = try c.decodeIfPresent(String.self, forKey: .enhanceShortcut) ?? d.enhanceShortcut
+            enhanceLevel = try c.decodeIfPresent(String.self, forKey: .enhanceLevel) ?? d.enhanceLevel
+            enhanceFocus = try c.decodeIfPresent(String.self, forKey: .enhanceFocus) ?? d.enhanceFocus
         }
     }
 
