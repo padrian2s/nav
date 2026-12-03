@@ -1042,8 +1042,16 @@ final class ComposerThumb: NSView {
         label.frame.origin = NSPoint(x: 3, y: 3)
         addSubview(label)
 
-        let remove = ActionButton(symbol: "xmark.circle.fill", action: onRemove)
-        remove.frame = NSRect(x: width - 18, y: height - 18, width: 16, height: 16)
+        // A dark disc with a white ×, visible on light and dark pictures alike.
+        let remove = ActionButton(symbol: "xmark", action: onRemove)
+        remove.symbolConfiguration = .init(pointSize: 9, weight: .bold)
+        remove.frame = NSRect(x: width - 21, y: height - 21, width: 18, height: 18)
+        remove.wantsLayer = true
+        remove.layer?.cornerRadius = 9
+        remove.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.65).cgColor
+        remove.layer?.borderWidth = 1
+        remove.layer?.borderColor = NSColor.white.withAlphaComponent(0.8).cgColor
+        remove.toolTip = "Remove image #\(number)"
         addSubview(remove)
     }
 
