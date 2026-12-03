@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 // ↵ send · ⇧↵ newline · ⌘I enhance (composer.enhanceShortcut) · ⌥↵ enhance + send · ⌘↵ send without Enter
 // ⌘V pastes images too: "[Image #n]" in the text, a thumbnail below it; sent to Claude Code as attachments.
 // ⌘K with a selection: say how to change just that part, the AI rewrites it.
-// ↑/↓ history (per tab) · ⌘W or × hides (so does ⌘⇧Space); esc does nothing here. Movable by its header and resizable; size and position are remembered across launches.
+// ↑/↓ history: the Claude Code session's prompts in this tab, else what was sent from here (per tab) · ⌘W or × hides (so does ⌘⇧Space); esc does nothing here. Movable by its header and resizable; size and position are remembered across launches.
 
 private let iTermBundleID = TabApp.iTerm.bundleID
 
@@ -349,6 +349,7 @@ enum ITerm {
 
     struct SessionInfo: Equatable {
         let id: String, name: String, profile: String, path: String
+        var tty = ""
         var label: String {
             let home = NSHomeDirectory()
             let p = path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
@@ -364,6 +365,7 @@ enum ITerm {
             set sid to id
             set nm to name
             set pn to profile name
+            set tt to tty
             try
                 set pth to (variable named "session.path")
             on error
@@ -371,7 +373,7 @@ enum ITerm {
             end try
         end tell
     end tell
-    return sid & (character id 31) & nm & (character id 31) & pn & (character id 31) & pth
+    return sid & (character id 31) & nm & (character id 31) & pn & (character id 31) & pth & (character id 31) & tt
     """
 
     /// Current session's id/name/profile/path. Runs on a private serial queue, calls back on main.
@@ -381,8 +383,8 @@ enum ITerm {
             var err: NSDictionary?
             let out = infoScript?.executeAndReturnError(&err).stringValue
             var info: SessionInfo?
-            if let parts = out?.components(separatedBy: "\u{1f}"), parts.count == 4, !parts[0].isEmpty {
-                info = SessionInfo(id: parts[0], name: parts[1], profile: parts[2], path: parts[3])
+            if let parts = out?.components(separatedBy: "\u{1f}"), parts.count == 5, !parts[0].isEmpty {
+                info = SessionInfo(id: parts[0], name: parts[1], profile: parts[2], path: parts[3], tty: parts[4])
             }
             DispatchQueue.main.async { completion(info) }
         }
@@ -591,6 +593,9 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     /// Per-tab state, keyed by iTerm2 session id.
     struct TabState { var text = ""; var history: [String] = []; var historyIndex = 0; var draft = "" }
     var tabs: [String: TabState] = [:]
+    /// What ↑/↓ walk through: the Claude Code session's prompts in this tab, else what the composer sent.
+    var navList: [String] = []
+    var navigating = false
     var session: ITerm.SessionInfo?
     var state = TabState()          // live state of the current tab
     var followTimer: Timer?
@@ -1015,6 +1020,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private func switchTo(_ info: ITerm.SessionInfo) {
         let old = session
         if let old, old.id != info.id {
+            navigating = false
             state.text = textView.string
             tabs[old.id] = state
             state = tabs[info.id] ?? TabState()
@@ -1144,6 +1150,8 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         }
         if state.history.last != text { state.history.append(text) }
         state.historyIndex = state.history.count
+        navigating = false
+        hint.stringValue = Self.defaultHint
         state.draft = ""
         setText("")
     }
@@ -1208,12 +1216,33 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     }
 
     private func navigateHistory(_ delta: Int) {
-        guard !state.history.isEmpty else { return }
-        if state.historyIndex == state.history.count { state.draft = textView.string }
-        let next = max(0, min(state.history.count, state.historyIndex + delta))
+        var fromClaude = false
+        if !navigating {
+            guard delta < 0 else { return }
+            if let tty = session?.tty, let prompts = ClaudeHistory.prompts(tty: tty), !prompts.isEmpty {
+                navList = prompts
+                fromClaude = true
+            } else {
+                navList = state.history
+            }
+            guard !navList.isEmpty else { return }
+            state.draft = textView.string
+            state.historyIndex = navList.count
+            navigating = true
+        } else {
+            fromClaude = navList != state.history
+        }
+        let next = max(0, min(navList.count, state.historyIndex + delta))
         guard next != state.historyIndex else { return }
         state.historyIndex = next
-        setText(next == state.history.count ? state.draft : state.history[next])
+        if next == navList.count {
+            navigating = false
+            setText(state.draft)
+            hint.stringValue = Self.defaultHint
+        } else {
+            setText(navList[next])
+            hint.stringValue = "\(fromClaude ? "Claude Code history" : "Sent from here") · \(navList.count - next) of \(navList.count)   ↓ newer"
+        }
     }
 
     private func setText(_ s: String) {
@@ -1462,5 +1491,90 @@ extension Composer {
         guard found.location != NSNotFound, textView.shouldChangeText(in: found, replacementString: "") else { return }
         textView.replaceCharacters(in: found, with: "")
         textView.didChangeText()
+    }
+}
+
+/// The prompts of the Claude Code session running in an iTerm2 tab, oldest first, as its own ↑ shows them.
+/// The tab's tty gives the claude process; `<config dir>/sessions/<pid>.json` gives its session id;
+/// `<config dir>/history.jsonl` has the prompts, with pastes kept aside (inline or in paste-cache).
+enum ClaudeHistory {
+    /// ~/.claude and any ~/.claude-* (CLAUDE_CONFIG_DIR) that has a sessions folder.
+    static var configDirs: [URL] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? []
+        return names.filter { $0 == ".claude" || $0.hasPrefix(".claude-") }.map { home.appendingPathComponent($0) }
+            .filter { FileManager.default.fileExists(atPath: $0.appendingPathComponent("sessions").path) }
+    }
+
+    static func prompts(tty: String) -> [String]? {
+        guard let (dir, sessionId) = session(tty: tty) else { return nil }
+        return prompts(in: dir, sessionId: sessionId)
+    }
+
+    /// The config dir and session id of the claude process on this tty.
+    static func session(tty: String) -> (URL, String)? {
+        let name = (tty as NSString).lastPathComponent
+        guard !name.isEmpty else { return nil }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-t", name, "-o", "pid=,command="]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        p.waitUntilExit()
+        let pids = out.split(separator: "\n").compactMap { line -> String? in
+            let f = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            guard f.count == 2, let cmd = f[1].split(separator: " ").first,
+                  (cmd as Substring).split(separator: "/").last == "claude" else { return nil }
+            return String(f[0])
+        }
+        let dirs = configDirs
+        for pid in pids.reversed() {   // the newest claude on the tty
+            for dir in dirs {
+                let file = dir.appendingPathComponent("sessions/\(pid).json")
+                if let data = try? Data(contentsOf: file),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let id = obj["sessionId"] as? String {
+                    return (dir, id)
+                }
+            }
+        }
+        return nil
+    }
+
+    private struct Entry: Decodable {
+        let display: String
+        let sessionId: String?
+        let pastedContents: [String: Paste]?
+        struct Paste: Decodable { let id: Int?; let type: String?; let content: String?; let contentHash: String? }
+    }
+
+    private static let pasteRef = try! Regex(#"\[Pasted text #(\d+)[^\]]*\]"#)
+
+    static func prompts(in dir: URL, sessionId: String) -> [String] {
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("history.jsonl")),
+              let text = String(data: data, encoding: .utf8) else { return [] }
+        var result: [String] = []
+        for line in text.split(separator: "\n") where line.contains(sessionId) {
+            guard let e = try? JSONDecoder().decode(Entry.self, from: Data(line.utf8)), e.sessionId == sessionId else { continue }
+            var prompt = e.display
+            if let pastes = e.pastedContents, !pastes.isEmpty {
+                prompt = prompt.replacing(pasteRef) { match in
+                    let key = String(match.output[1].substring ?? "")
+                    guard let paste = pastes[key] else { return String(match.output[0].substring ?? "") }
+                    if let c = paste.content { return c }
+                    if let h = paste.contentHash,
+                       let c = try? String(contentsOf: dir.appendingPathComponent("paste-cache/\(h).txt"), encoding: .utf8) {
+                        return c
+                    }
+                    return String(match.output[0].substring ?? "")
+                }
+            }
+            if prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || result.last == prompt { continue }
+            result.append(prompt)
+        }
+        return result
     }
 }
