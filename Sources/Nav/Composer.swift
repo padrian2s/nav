@@ -460,8 +460,24 @@ final class ComposerTextView: NSTextView {
     override func cancelOperation(_ sender: Any?) {}
 
     private var caret: Int { selectedRange().location }
-    private var isCaretOnFirstLine: Bool { !(string as NSString).substring(to: caret).contains("\n") }
-    private var isCaretOnLastLine: Bool { !(string as NSString).substring(from: caret).contains("\n") }
+    /// On the first / last line as shown, wrapped lines included: only there ↑ / ↓ go to the history.
+    private var isCaretOnFirstLine: Bool { caretLine.map { $0.minY <= lineRect(at: 0).minY + 1 } ?? true }
+    private var isCaretOnLastLine: Bool {
+        let length = (string as NSString).length
+        return caretLine.map { $0.maxY >= lineRect(at: length).maxY - 1 } ?? true
+    }
+
+    private var caretLine: NSRect? { string.isEmpty ? nil : lineRect(at: caret) }
+
+    /// The line fragment holding the character at `index` (the extra line after a final newline at the end).
+    private func lineRect(at index: Int) -> NSRect {
+        guard let lm = layoutManager, let tc = textContainer else { return .zero }
+        lm.ensureLayout(for: tc)
+        let length = (string as NSString).length
+        if index >= length, !lm.extraLineFragmentRect.isEmpty { return lm.extraLineFragmentRect }
+        let glyph = lm.glyphIndexForCharacter(at: min(index, max(length - 1, 0)))
+        return lm.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+    }
 }
 
 final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
