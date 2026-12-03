@@ -6,7 +6,8 @@ import UniformTypeIdentifiers
 // session, with optional AI rewriting (DeepSeek / any OpenAI-compatible API) for Claude Code prompts.
 // ↵ send · ⇧↵ newline · ⌘I enhance (composer.enhanceShortcut) · ⌥↵ enhance + send · ⌘↵ send without Enter
 // ⌘V pastes images too: "[Image #n]" in the text, a thumbnail below it; sent to Claude Code as attachments.
-// ↑/↓ history (per tab) · ⌘W or × hides (so does ⌘⇧Space); esc does nothing here. Resizable; size and offset are remembered.
+// ⌘K with a selection: say how to change just that part, the AI rewrites it.
+// ↑/↓ history (per tab) · ⌘W or × hides (so does ⌘⇧Space); esc does nothing here. Movable by its header and resizable; size and position are remembered across launches.
 
 private let iTermBundleID = TabApp.iTerm.bundleID
 
@@ -161,6 +162,46 @@ enum Enhancer {
 
     static func enhance(_ text: String, completion: @escaping (Result<String, Error>) -> Void) {
         let cfg = Config.current.composer
+        complete(system: systemPrompt(cfg), user: text, temperature: temperature(cfg), completion: completion)
+    }
+
+    /// Rewrites only `selection` (a part of `text`) as `instruction` says; returns the new selection.
+    static func editSelection(_ selection: String, in text: String, instruction: String,
+                              completion: @escaping (Result<String, Error>) -> Void) {
+        let lang = Config.current.composer.outputLanguage
+        let system = """
+        You edit one part of a developer's prompt for Claude Code, an AI coding agent.
+        You get the whole prompt for context, the selected part, and an instruction saying how to change it.
+
+        Rules:
+        - Rewrite only the selected part, as the instruction says. Change nothing the instruction does not ask for.
+        - Keep code, commands, file names, paths, identifiers, URLs, numbers and image placeholders such as \
+        [Image #1] exactly as written, unless the instruction is about them.
+        - Keep the selected part's language and format (plain text, bullet points, Markdown) unless the instruction \
+        asks otherwise. If it has to be written fresh, write it in \(lang.isEmpty ? "English" : lang).
+        - The result must fit back where the selected part was: same role in the sentence or list.
+        - Output only the new text for the selected part: no quotes, no labels, no explanations, nothing else from \
+        the prompt, no code fences around it.
+        """
+        let user = """
+        <whole_prompt>
+        \(text)
+        </whole_prompt>
+
+        <selected_part>
+        \(selection)
+        </selected_part>
+
+        <instruction>
+        \(instruction)
+        </instruction>
+        """
+        complete(system: system, user: user, temperature: 0.3, completion: completion)
+    }
+
+    private static func complete(system: String, user: String, temperature: Double,
+                                 completion: @escaping (Result<String, Error>) -> Void) {
+        let cfg = Config.current.composer
         let key = cfg.apiKey.isEmpty ? (ProcessInfo.processInfo.environment["DEEPSEEK_API_KEY"] ?? "") : cfg.apiKey
         guard !key.isEmpty else {
             return completion(.failure(msg("No API key: set composer.apiKey in ~/.config/nav/config.json")))
@@ -173,8 +214,8 @@ enum Enhancer {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONEncoder().encode(Req(
             model: cfg.model.isEmpty ? "deepseek-chat" : cfg.model,
-            messages: [Msg(role: "system", content: systemPrompt(cfg)), Msg(role: "user", content: text)],
-            temperature: temperature(cfg)))
+            messages: [Msg(role: "system", content: system), Msg(role: "user", content: user)],
+            temperature: temperature))
 
         URLSession.shared.dataTask(with: req) { data, resp, err in
             let result: Result<String, Error>
@@ -371,6 +412,7 @@ final class ComposerTextView: NSTextView {
     var onEnhance: ((Bool) -> Void)?      // Bool = send after enhancing
     var onHistory: ((Int) -> Void)?       // -1 older, +1 newer
     var onClose: (() -> Void)?
+    var onEditSelection: (() -> Void)?
     var onPasteImages: ((NSPasteboard) -> Bool)?   // true = the pasteboard held images and they were inserted
 
     override func paste(_ sender: Any?) {
@@ -403,6 +445,10 @@ final class ComposerTextView: NSTextView {
            onPasteImages?(.general) == true {
             return true
         }
+        if Int(event.keyCode) == kVK_ANSI_K,
+           event.modifierFlags.intersection([.control, .option, .shift, .command]) == .command {
+            onEditSelection?(); return true
+        }
         if Int(event.keyCode) == kVK_ANSI_W,
            event.modifierFlags.intersection([.control, .option, .shift, .command]) == .command {
             onClose?(); return true
@@ -428,6 +474,11 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     let enhanceButton = NSButton(title: "✦ Enhance", target: nil, action: nil)
     let spinner = NSProgressIndicator()
     let closeButton = NSButton()
+    /// ⌘K: a field over the text that says how to change the selection.
+    let editBar = NSVisualEffectView()
+    let editField = NSTextField()
+    var editRange: NSRange?
+    var dragging = false
     let thumbs = NSStackView()
     let thumbHeight: CGFloat = 52
     /// How much the AI rewrites, and what the request is about; saved to the config.
@@ -452,7 +503,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     static var enhanceShortcut: Shortcut {
         Shortcut(Config.current.composer.enhanceShortcut) ?? Shortcut(keyCode: kVK_ANSI_I, modifiers: .command)
     }
-    static var defaultHint: String { "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘Z undo   ⌘W close" }
+    static var defaultHint: String { "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘K edit selection   ⌘Z undo   ⌘W close" }
     let pad: CGFloat = 14
     let header: CGFloat = 30
     let defaults = UserDefaults.standard
@@ -479,7 +530,8 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
         [.closeButton, .miniaturizeButton, .zoomButton].forEach { panel.standardWindowButton($0)?.isHidden = true }
-        panel.isMovable = false
+        panel.isMovable = true
+        panel.isMovableByWindowBackground = true   // drag it by the header
         panel.isFloatingPanel = true
         panel.level = .floating
         panel.hidesOnDeactivate = false
@@ -590,6 +642,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         textView.onEnhance = { [weak self] send in self?.enhance(thenSend: send) }
         textView.onHistory = { [weak self] d in self?.navigateHistory(d) }
         textView.onClose = { [weak self] in self?.hide() }
+        textView.onEditSelection = { [weak self] in self?.toggleEditBar() }
         textView.onPasteImages = { [weak self] pb in self?.pasteImages(from: pb) ?? false }
 
         scroll.frame = NSRect(x: pad, y: pad - 4, width: b.width - pad * 2, height: b.height - header - pad + 4)
@@ -618,6 +671,106 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         thumbs.autoresizingMask = [.width]
         thumbs.isHidden = true
         fx.addSubview(thumbs)
+
+        editBar.material = .popover
+        editBar.state = .active
+        editBar.wantsLayer = true
+        editBar.layer?.cornerRadius = 8
+        editBar.layer?.borderWidth = 1
+        editBar.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.6).cgColor
+        editBar.frame = NSRect(x: pad, y: b.height - header - 34, width: b.width - pad * 2, height: 30)
+        editBar.autoresizingMask = [.width, .minYMargin]
+        editBar.isHidden = true
+        let icon = NSTextField(labelWithString: "✎")
+        icon.font = .systemFont(ofSize: 13, weight: .semibold)
+        icon.textColor = .controlAccentColor
+        icon.frame = NSRect(x: 8, y: 6, width: 16, height: 18)
+        editBar.addSubview(icon)
+        editField.placeholderString = "How should the selected text change?  ↵ apply"
+        editField.font = .systemFont(ofSize: 12.5)
+        editField.isBordered = false
+        editField.drawsBackground = false
+        editField.focusRingType = .none
+        editField.frame = NSRect(x: 28, y: 6, width: editBar.frame.width - 56, height: 18)
+        editField.autoresizingMask = [.width]
+        editField.target = self
+        editField.action = #selector(applyEdit)
+        editBar.addSubview(editField)
+        let cancel = ActionButton(symbol: "xmark", action: { [weak self] in self?.closeEditBar() })
+        cancel.contentTintColor = .secondaryLabelColor
+        cancel.toolTip = "Cancel (⌘K)"
+        cancel.frame = NSRect(x: editBar.frame.width - 24, y: 7, width: 16, height: 16)
+        cancel.autoresizingMask = [.minXMargin]
+        editBar.addSubview(cancel)
+        fx.addSubview(editBar)
+    }
+
+    // MARK: Edit selection (⌘K)
+
+    func toggleEditBar() {
+        if !editBar.isHidden { return closeEditBar() }
+        let range = textView.selectedRange()
+        guard !enhancing, range.length > 0 else {
+            hint.stringValue = "select some text first, then ⌘K"
+            NSSound.beep()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                if self?.enhancing == false { self?.hint.stringValue = Self.defaultHint }
+            }
+            return
+        }
+        editRange = range
+        textView.showFindIndicator(for: range)
+        editBar.isHidden = false
+        scroll.frame.size.height -= 36      // the text moves down, under the bar
+        panel.makeFirstResponder(editField)
+    }
+
+    func closeEditBar() {
+        guard !editBar.isHidden else { return }
+        editBar.isHidden = true
+        scroll.frame.size.height += 36
+        editField.stringValue = ""
+        if let r = editRange, NSMaxRange(r) <= (textView.string as NSString).length { textView.setSelectedRange(r) }
+        editRange = nil
+        panel.makeFirstResponder(textView)
+    }
+
+    @objc private func applyEdit() {
+        let instruction = editField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let range = editRange, !instruction.isEmpty, !enhancing,
+              NSMaxRange(range) <= (textView.string as NSString).length else { return }
+        let text = textView.string
+        let selection = (text as NSString).substring(with: range)
+        // The model trims; put back the selection's own leading / trailing whitespace.
+        let lead = String(selection.prefix { $0.isWhitespace }), trail = String(selection.reversed().prefix { $0.isWhitespace }.reversed())
+        enhancing = true
+        editField.isEnabled = false
+        textView.isEditable = false
+        spinner.startAnimation(nil)
+        hint.stringValue = "editing the selection with AI…"
+        Enhancer.editSelection(selection, in: text, instruction: instruction) { [weak self] result in
+            guard let self else { return }
+            self.enhancing = false
+            self.editField.isEnabled = true
+            self.textView.isEditable = true
+            self.spinner.stopAnimation(nil)
+            switch result {
+            case .success(let out) where self.textView.string == text:
+                let replacement = lead + out + trail
+                if self.textView.shouldChangeText(in: range, replacementString: replacement) {
+                    self.textView.textStorage?.replaceCharacters(in: range, with: NSAttributedString(string: replacement, attributes: self.textView.typingAttributes))
+                    self.textView.didChangeText()
+                }
+                self.editRange = NSRange(location: range.location, length: (replacement as NSString).length)
+                self.hint.stringValue = Self.defaultHint
+                self.closeEditBar()
+            case .success:
+                self.hint.stringValue = "⚠︎ the text changed meanwhile, nothing replaced"
+            case .failure(let e):
+                self.hint.stringValue = "⚠︎ " + e.localizedDescription
+                NSSound.beep()
+            }
+        }
     }
 
     var isVisible: Bool { panel.isVisible }
@@ -747,6 +900,12 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         followTimer?.invalidate()
         followTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             guard let self, !self.panel.inLiveResize, let f = ITerm.frontWindowFrame() else { return }
+            if self.dragging {
+                // Dragged by the user: follow again once the mouse is up, from where it was dropped.
+                guard NSEvent.pressedMouseButtons == 0 else { return }
+                self.dragging = false
+                self.saveGeometry()
+            }
             self.place(over: f)
         }
     }
@@ -763,7 +922,13 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         if panel.frame != f { panel.setFrame(f, display: true) }
     }
 
-    func windowDidEndLiveResize(_ notification: Notification) {
+    /// Only user drags send this (not setFrame), so following pauses until the mouse is released.
+    func windowWillMove(_ notification: Notification) { dragging = true }
+
+    func windowDidEndLiveResize(_ notification: Notification) { saveGeometry() }
+
+    /// Size and position relative to the iTerm2 window, kept in Nav's defaults across launches.
+    private func saveGeometry() {
         let f = panel.frame
         savedSize = f.size
         if let win = ITerm.frontWindowFrame() {
