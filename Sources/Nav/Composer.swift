@@ -4,7 +4,7 @@ import Carbon.HIToolbox
 // Prompt composer: a floating input panel over the frontmost iTerm2 window that sends to the active
 // session, with optional AI rewriting (DeepSeek / any OpenAI-compatible API) for Claude Code prompts.
 // ↵ send · ⇧↵ newline · ⌘I enhance (composer.enhanceShortcut) · ⌥↵ enhance + send · ⌘↵ send without Enter
-// ↑/↓ history (per tab) · esc hide. Resizable; size and offset are remembered.
+// ↑/↓ history (per tab) · esc hide (empty: esc to the tab, interrupting Claude Code). Resizable; size and offset are remembered.
 
 private let iTermBundleID = TabApp.iTerm.bundleID
 
@@ -287,6 +287,13 @@ enum ITerm {
     /// Send text to the current session. User text is passed as argv, never interpolated into script source.
     /// Multi-line text is wrapped in bracketed-paste markers so TUIs like Claude Code receive it as one
     /// paste instead of submitting at the first newline.
+    static func sendEscape() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", "tell application id \"\(iTermBundleID)\" to tell current session of current window to write text (ASCII character 27) newline NO"]
+        try? p.run()
+    }
+
     static func send(_ text: String, newline: Bool) {
         var payload = text
         if text.contains("\n") { payload = "\u{1b}[200~" + text + "\u{1b}[201~" }
@@ -319,6 +326,9 @@ enum ITerm {
 final class ComposerPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    var onEscape: (() -> Void)?
+    /// esc while something other than the text has focus.
+    override func cancelOperation(_ sender: Any?) { onEscape?() }
 }
 
 final class ComposerTextView: NSTextView {
@@ -387,7 +397,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     static var enhanceShortcut: Shortcut {
         Shortcut(Config.current.composer.enhanceShortcut) ?? Shortcut(keyCode: kVK_ANSI_I, modifiers: .command)
     }
-    static var defaultHint: String { "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘Z undo   esc" }
+    static var defaultHint: String { "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘Z undo   esc hide · empty: interrupt" }
     let pad: CGFloat = 14
     let header: CGFloat = 30
     let defaults = UserDefaults.standard
@@ -445,6 +455,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         enhanceButton.toolTip = "Enhance with AI (\(Composer.enhanceShortcut.label))"
         enhanceButton.target = self
         enhanceButton.action = #selector(enhanceClicked)
+        enhanceButton.refusesFirstResponder = true
         enhanceButton.sizeToFit()
         enhanceButton.frame.origin = NSPoint(x: title.frame.maxX + 8, y: b.height - header + 5)
         enhanceButton.autoresizingMask = [.minYMargin]
@@ -458,6 +469,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
             for (i, option) in options.enumerated() { control.setToolTip(option.2, forSegment: i) }
             control.target = self
             control.action = action
+            control.refusesFirstResponder = true   // keep typing (and esc) in the text
             control.sizeToFit()
             control.frame.origin = NSPoint(x: x, y: b.height - header + 6)
             control.autoresizingMask = [.minYMargin]
@@ -509,7 +521,8 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         textView.delegate = self
         textView.onSubmit = { [weak self] nl in self?.submit(newline: nl) }
         textView.onEnhance = { [weak self] send in self?.enhance(thenSend: send) }
-        textView.onCancel = { [weak self] in self?.hide() }
+        textView.onCancel = { [weak self] in self?.escape() }
+        panel.onEscape = { [weak self] in self?.escape() }
         textView.onHistory = { [weak self] d in self?.navigateHistory(d) }
 
         scroll.frame = NSRect(x: pad, y: pad - 4, width: b.width - pad * 2, height: b.height - header - pad + 4)
@@ -548,12 +561,14 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         config.composer.enhanceLevel = Composer.levels[max(levelControl.selectedSegment, 0)].0
         config.save()
         syncEnhanceOptions()
+        panel.makeFirstResponder(textView)
     }
 
     @objc private func focusChanged() {
         var config = Config.current
         config.composer.enhanceFocus = Composer.focuses[max(focusControl.selectedSegment, 0)].0
         config.save()
+        panel.makeFirstResponder(textView)
     }
 
     func show() {
@@ -639,6 +654,12 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         placeholder.font = font
         placeholder.sizeToFit()
         placeholder.frame.origin = NSPoint(x: pad, y: scroll.frame.maxY - placeholder.frame.height - 2)
+    }
+
+    /// esc: with text, hides the composer (the text stays). Empty, it reaches the tab, so it
+    /// interrupts Claude Code like esc there.
+    func escape() {
+        if textView.string.isEmpty { ITerm.sendEscape() } else { hide() }
     }
 
     func hide() {
