@@ -4,7 +4,7 @@ import Carbon.HIToolbox
 // Prompt composer: a floating input panel over the frontmost iTerm2 window that sends to the active
 // session, with optional AI rewriting (DeepSeek / any OpenAI-compatible API) for Claude Code prompts.
 // ↵ send · ⇧↵ newline · ⌘I enhance (composer.enhanceShortcut) · ⌥↵ enhance + send · ⌘↵ send without Enter
-// ↑/↓ history (per tab). Esc does nothing here (⌘⇧Space hides). Resizable; size and offset are remembered.
+// ↑/↓ history (per tab) · ⌘W or × hides (so does ⌘⇧Space); esc does nothing here. Resizable; size and offset are remembered.
 
 private let iTermBundleID = TabApp.iTerm.bundleID
 
@@ -325,6 +325,7 @@ final class ComposerTextView: NSTextView {
     var onSubmit: ((Bool) -> Void)?       // Bool = press Enter after
     var onEnhance: ((Bool) -> Void)?      // Bool = send after enhancing
     var onHistory: ((Int) -> Void)?       // -1 older, +1 newer
+    var onClose: (() -> Void)?
 
     override func keyDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -345,6 +346,10 @@ final class ComposerTextView: NSTextView {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if Composer.enhanceShortcut.matches(event) { onEnhance?(false); return true }
+        if Int(event.keyCode) == kVK_ANSI_W,
+           event.modifierFlags.intersection([.control, .option, .shift, .command]) == .command {
+            onClose?(); return true
+        }
         return super.performKeyEquivalent(with: event)
     }
 
@@ -365,6 +370,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     let placeholder = NSTextField(labelWithString: "Describe what you want… \(Composer.enhanceShortcut.label) to enhance with AI")
     let enhanceButton = NSButton(title: "✦ Enhance", target: nil, action: nil)
     let spinner = NSProgressIndicator()
+    let closeButton = NSButton()
     /// How much the AI rewrites, and what the request is about; saved to the config.
     static let levels = [("low", "Low", "Grammar and spelling only"),
                          ("medium", "Med", "A clear prompt, nothing added"),
@@ -387,7 +393,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     static var enhanceShortcut: Shortcut {
         Shortcut(Config.current.composer.enhanceShortcut) ?? Shortcut(keyCode: kVK_ANSI_I, modifiers: .command)
     }
-    static var defaultHint: String { "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘Z undo" }
+    static var defaultHint: String { "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘Z undo   ⌘W close" }
     let pad: CGFloat = 14
     let header: CGFloat = 30
     let defaults = UserDefaults.standard
@@ -485,7 +491,19 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
-        spinner.frame = NSRect(x: b.width - pad - 16, y: b.height - header + 7, width: 16, height: 16)
+        closeButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Close")
+        closeButton.contentTintColor = .tertiaryLabelColor
+        closeButton.isBordered = false
+        closeButton.imagePosition = .imageOnly
+        closeButton.refusesFirstResponder = true
+        closeButton.toolTip = "Close (⌘W)"
+        closeButton.target = self
+        closeButton.action = #selector(closeClicked)
+        closeButton.frame = NSRect(x: b.width - pad - 16, y: b.height - header + 7, width: 16, height: 16)
+        closeButton.autoresizingMask = [.minXMargin, .minYMargin]
+        fx.addSubview(closeButton)
+
+        spinner.frame = NSRect(x: b.width - pad - 40, y: b.height - header + 7, width: 16, height: 16)
         spinner.autoresizingMask = [.minXMargin, .minYMargin]
         fx.addSubview(spinner)
         layoutHeader()
@@ -512,6 +530,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         textView.onSubmit = { [weak self] nl in self?.submit(newline: nl) }
         textView.onEnhance = { [weak self] send in self?.enhance(thenSend: send) }
         textView.onHistory = { [weak self] d in self?.navigateHistory(d) }
+        textView.onClose = { [weak self] in self?.hide() }
 
         scroll.frame = NSRect(x: pad, y: pad - 4, width: b.width - pad * 2, height: b.height - header - pad + 4)
         scroll.autoresizingMask = [.width, .height]
@@ -615,7 +634,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         let y = b.height - header + 8
         target.sizeToFit()
         let x0 = focusControl.frame.maxX + 10
-        let right = b.width - pad - 22
+        let right = b.width - pad - 46
         let avail = right - x0
         let tw = min(target.frame.width, max(avail * 0.55, 80))
         target.frame = NSRect(x: x0, y: y, width: tw, height: 14)
@@ -702,6 +721,8 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         state.draft = ""
         setText("")
     }
+
+    @objc private func closeClicked() { hide() }
 
     @objc private func enhanceClicked() { enhance(thenSend: false) }
 
