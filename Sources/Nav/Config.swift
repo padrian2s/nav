@@ -91,6 +91,10 @@ struct Config: Codable {
         var enhancePreset = "spec"
         /// What the request is about: "backend", "ui" or "combined".
         var enhanceFocus = "combined"
+        /// In apps other than iTerm2: the kind of text ("prompt", "message", "email", "text") and its language
+        /// ("" = the draft's own).
+        var generalPreset = "prompt"
+        var generalLanguage = ""
         /// Size of the composer's buttons and header text: 1 = default.
         var uiScale = 1.0
         /// Font size of the text in points; 0 = the same as the iTerm2 profile.
@@ -111,6 +115,8 @@ struct Config: Codable {
             enhanceLevel = ["low": "fix", "medium": "m", "verbose": "l"][level] ?? level   // older names
             enhancePreset = try c.decodeIfPresent(String.self, forKey: .enhancePreset) ?? d.enhancePreset
             enhanceFocus = try c.decodeIfPresent(String.self, forKey: .enhanceFocus) ?? d.enhanceFocus
+            generalPreset = try c.decodeIfPresent(String.self, forKey: .generalPreset) ?? d.generalPreset
+            generalLanguage = try c.decodeIfPresent(String.self, forKey: .generalLanguage) ?? d.generalLanguage
             uiScale = try c.decodeIfPresent(Double.self, forKey: .uiScale) ?? d.uiScale
             textSize = try c.decodeIfPresent(Double.self, forKey: .textSize) ?? d.textSize
         }

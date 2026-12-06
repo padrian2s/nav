@@ -212,10 +212,10 @@ enum Enhancer {
         }
     }
 
-    static func enhance(_ text: String, completion: @escaping (Result<String, Error>) -> Void) {
+    static func enhance(_ text: String, general: Bool = false, completion: @escaping (Result<String, Error>) -> Void) {
         let cfg = Config.current.composer
-        complete(system: systemPrompt(cfg, inputWords: words(text)), user: text, temperature: temperature(cfg),
-                 completion: completion)
+        let system = general ? generalSystemPrompt(cfg, inputWords: words(text)) : systemPrompt(cfg, inputWords: words(text))
+        complete(system: system, user: text, temperature: temperature(cfg), completion: completion)
     }
 
     /// Rewrites only `selection` (a part of `text`) as `instruction` says; returns the new selection.
@@ -612,6 +612,9 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     var tabs: [String: TabState] = [:]
     /// What ↑/↓ walk through: the Claude Code session's prompts in this tab, else what the composer sent.
     var navList: [String] = []
+    /// Set while writing for an app other than iTerm2: where ↵ inserts the text.
+    var general: GeneralTarget?
+    var presetList: [(String, String, String)] { general != nil ? Enhancer.generalPresets : Enhancer.presets }
     var navigating = false
     var session: ITerm.SessionInfo?
     var state = TabState()          // live state of the current tab
@@ -625,7 +628,11 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     static var enhanceShortcut: Shortcut {
         Shortcut(Config.current.composer.enhanceShortcut) ?? Shortcut(keyCode: kVK_ANSI_I, modifiers: .command)
     }
-    static var defaultHint: String { "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘K edit selection   ⌘W close" }
+    static var isGeneral = false
+    static var defaultHint: String {
+        isGeneral ? "↵ insert   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+insert   ⌘K edit selection   ⌘W close"
+                  : "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘K edit selection   ⌘W close"
+    }
     let pad: CGFloat = 14
     /// Two rows: title, Enhance, target, hints, close; then kind, size, area.
     var scale: CGFloat = 1
@@ -919,7 +926,8 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
     private func syncEnhanceOptions() {
         let cfg = Config.current.composer
-        presetControl.selectedSegment = Enhancer.presets.firstIndex { $0.0 == cfg.enhancePreset } ?? 0
+        let preset = general != nil ? cfg.generalPreset : cfg.enhancePreset
+        presetControl.selectedSegment = presetList.firstIndex { $0.0 == preset } ?? 0
         levelControl.selectedSegment = Enhancer.levels.firstIndex { $0.0 == cfg.enhanceLevel } ?? 2
         focusControl.selectedSegment = Composer.focuses.firstIndex { $0.0 == cfg.enhanceFocus } ?? 2
         // grammar fixes don't depend on the kind or the area
@@ -989,10 +997,17 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
         var x = pad
         let groups: [(NSSegmentedControl, [String], (Int) -> String)] = [
-            (presetControl, Enhancer.presets.map(\.1), { "⌘\($0 + 1)" }),
+            (presetControl, presetList.map(\.1), { "⌘\($0 + 1)" }),
             (levelControl, Enhancer.levels.map(\.1), { "⌥\($0 + 1)" }),
             (focusControl, Composer.focuses.map(\.1), { "⌘⇧\($0 + 1)" }),
         ]
+        presetControl.segmentCount = presetList.count
+        for (i, option) in presetList.enumerated() { presetControl.setToolTip("\(option.2)  (⌘\(i + 1))", forSegment: i) }
+        focusControl.isHidden = general != nil   // backend / UI is about code
+        title.stringValue = general != nil ? "✦ Write" : "✦ Prompt"
+        placeholder.stringValue = general.map { "Write anything… \(Composer.enhanceShortcut.label) to enhance, ↵ puts it into \($0.name)" }
+            ?? "Describe what you want… \(Composer.enhanceShortcut.label) to enhance with AI"
+        placeholder.sizeToFit()
         for (control, names, key) in groups {
             control.controlSize = scale < 1.15 ? .mini : scale < 1.45 ? .small : .regular
             for (i, name) in names.enumerated() {
@@ -1040,10 +1055,10 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         case .levelStep(let d): (control, index) = (levelControl, levelControl.selectedSegment + d)
         case .focus(let i): (control, index) = (focusControl, i)
         }
-        guard control.isEnabled, (0..<control.segmentCount).contains(index) else { NSSound.beep(); return }
+        guard control.isEnabled, !control.isHidden, (0..<control.segmentCount).contains(index) else { NSSound.beep(); return }
         control.selectedSegment = index
         _ = control.target?.perform(control.action, with: control)
-        let names = [Enhancer.presets.map(\.2), Enhancer.levels.map(\.2), Composer.focuses.map(\.2)]
+        let names = [presetList.map(\.2), Enhancer.levels.map(\.2), Composer.focuses.map(\.2)]
         let group = control === presetControl ? 0 : control === levelControl ? 1 : 2
         flashHint("\(control.label(forSegment: index) ?? ""): \(names[group][index])")
     }
@@ -1059,7 +1074,8 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
     @objc private func presetChanged() {
         var config = Config.current
-        config.composer.enhancePreset = Enhancer.presets[max(presetControl.selectedSegment, 0)].0
+        let id = presetList[max(presetControl.selectedSegment, 0)].0
+        if general != nil { config.composer.generalPreset = id } else { config.composer.enhancePreset = id }
         config.save()
         panel.makeFirstResponder(textView)
     }
@@ -1082,6 +1098,11 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     func show() {
         syncEnhanceOptions()
         if CGFloat(Config.current.composer.uiScale) != scale { applyScale() }
+        if general != nil { leaveGeneral() }
+        Composer.isGeneral = false
+        hint.stringValue = Self.defaultHint
+        applyScale()
+        dragging = false
         if session != nil { applyTermFont(lastTermFont) }   // the text size may have changed in Settings
         guard let frame = ITerm.frontWindowFrame() else { NSSound.beep(); return }
         place(over: frame)
@@ -1105,7 +1126,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         ITerm.currentSession { [weak self] info in
             guard let self else { return }
             self.sessionQueryInFlight = false
-            guard let info, info != self.session else { return }
+            guard let info, info != self.session, self.general == nil else { return }
             self.switchTo(info)
         }
     }
@@ -1122,6 +1143,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
             textView.undoManager?.removeAllActions()
         } else if old == nil {
             state = tabs[info.id] ?? state
+            if textView.string.isEmpty, !state.text.isEmpty { setText(state.text) }   // back from another app
         }
         if old?.profile != info.profile { applyTermFont(ITerm.font(profileName: info.profile)) }
         session = info
@@ -1152,8 +1174,10 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
     /// Match iTerm2's font, size, and cell spacing.
     func applyTermFont(_ tf: ITerm.TermFont?) {
-        lastTermFont = tf
-        var font = tf?.font ?? NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+        if general == nil { lastTermFont = tf }
+        let tf = general == nil ? tf : nil      // other apps: the system font, no terminal spacing
+        var font = general == nil ? tf?.font ?? NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+                                  : NSFont.systemFont(ofSize: 14)
         let size = Config.current.composer.textSize
         if size > 0 { font = NSFont(descriptor: font.fontDescriptor, size: size) ?? font }
         let advance = font.maximumAdvancement.width
@@ -1174,8 +1198,9 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     }
 
     func hide() {
+        let wasGeneral = general != nil
         dismissQuietly()
-        ITerm.app?.activate()
+        if !wasGeneral { ITerm.app?.activate() }   // another app is still active: leave it be
     }
 
     /// Hide without re-activating iTerm2 (used when the user switches to another app).
@@ -1183,6 +1208,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         followTimer?.invalidate(); followTimer = nil
         sessionTimer?.invalidate(); sessionTimer = nil
         panel.orderOut(nil)
+        if general != nil { leaveGeneral() }
     }
 
     private func startFollowing() {
@@ -1212,13 +1238,17 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     }
 
     /// Only user drags send this (not setFrame), so following pauses until the mouse is released.
-    func windowWillMove(_ notification: Notification) { dragging = true }
+    func windowWillMove(_ notification: Notification) { if general == nil { dragging = true } }
 
     func windowDidEndLiveResize(_ notification: Notification) { saveGeometry() }
 
     /// Size and position relative to the iTerm2 window, kept in Nav's defaults across launches.
     private func saveGeometry() {
         let f = panel.frame
+        if general != nil {
+            defaults.set(f.width, forKey: "composer.generalW"); defaults.set(f.height, forKey: "composer.generalH")
+            return
+        }
         savedSize = f.size
         if let win = ITerm.frontWindowFrame() {
             savedOffset = NSPoint(x: f.midX - win.midX, y: f.minY - win.minY)
@@ -1235,6 +1265,17 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private func submit(newline: Bool) {
         guard !enhancing else { return }
         let text = textView.string
+        if let g = general {
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return NSSound.beep() }
+            let parts: [ComposerImages.Part] = ComposerImages.numbers(in: text).isEmpty ? [.text(text)] : ComposerImages.parts(text)
+            if state.history.last != text { state.history.append(text) }
+            state.historyIndex = state.history.count
+            state.draft = ""
+            setText("")
+            dismissQuietly()
+            GeneralInsert.insert(parts, into: g.app)
+            return
+        }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             if newline { ITerm.send("", newline: true) }
             return
@@ -1267,7 +1308,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         spinner.startAnimation(nil)
         hint.stringValue = "enhancing with AI…"
         let origin = session?.id
-        Enhancer.enhance(text) { [weak self] result in
+        Enhancer.enhance(text, general: general != nil) { [weak self] result in
             guard let self else { return }
             if let origin, origin != self.session?.id {
                 // User switched tabs meanwhile: park the result in the original tab's draft.
@@ -1359,6 +1400,10 @@ extension Composer {
     func toggleFromShortcut() {
         if isVisible { return hide() }
         if ITerm.isFrontmost { return show() }
+        if let app = NSWorkspace.shared.frontmostApplication,
+           app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            return showGeneral(app)
+        }
         guard let app = ITerm.app else { return NSSound.beep() }
         app.activate()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.show() }
@@ -1371,10 +1416,79 @@ extension Composer {
         ) { [weak self] note in
             guard let self, self.isVisible else { return }
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            if app?.bundleIdentifier != iTermBundleID, app?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            let mine = ProcessInfo.processInfo.processIdentifier
+            if let g = self.general {
+                if app?.processIdentifier != g.app.processIdentifier, app?.processIdentifier != mine { self.dismissQuietly() }
+            } else if app?.bundleIdentifier != iTermBundleID, app?.processIdentifier != mine {
                 self.dismissQuietly()
             }
         }
+    }
+}
+
+extension Composer {
+    /// Opens the composer for another app, next to its focused field, with the field's selected text.
+    func showGeneral(_ app: NSRunningApplication) {
+        if let s = session {          // park the iTerm2 tab's draft; it comes back with that tab
+            state.text = textView.string
+            tabs[s.id] = state
+            session = nil
+        }
+        let g = GeneralTarget.capture(app)
+        general = g
+        Composer.isGeneral = true
+        state = tabs[g.key] ?? TabState()
+        setText(g.selection.isEmpty ? state.text : g.selection)
+        textView.undoManager?.removeAllActions()
+        target.stringValue = "→ " + g.name + (g.selection.isEmpty ? "" : " · replaces the selection")
+        target.toolTip = "↵ puts the text into \(g.name)'s focused field; nothing is sent"
+        hint.stringValue = Self.defaultHint
+        syncEnhanceOptions()
+        applyScale()
+        applyTermFont(nil)
+        placeGeneral(g.anchor, isField: g.anchorIsField)
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        panel.makeFirstResponder(textView)
+        layoutHeader()
+    }
+
+    /// Back to iTerm2 mode: the app's draft is kept for the next time.
+    func leaveGeneral() {
+        guard let g = general else { return }
+        state.text = textView.string
+        tabs[g.key] = state
+        general = nil
+        Composer.isGeneral = false
+        state = TabState()
+        setText("")
+    }
+
+    /// Under the field if it fits, else above it; a big field or a window gets it inside, near its bottom.
+    func placeGeneral(_ anchor: NSRect?, isField: Bool) {
+        let w0 = defaults.double(forKey: "composer.generalW"), h0 = defaults.double(forKey: "composer.generalH")
+        var size = NSSize(width: w0 > 0 ? w0 : 680, height: h0 > 0 ? h0 : 200)
+        let screen = NSScreen.screens.first { scr in anchor.map { scr.frame.contains(NSPoint(x: $0.midX, y: $0.midY)) } ?? false }
+            ?? NSScreen.main ?? NSScreen.screens[0]
+        let vis = screen.visibleFrame
+        size.width = min(size.width, vis.width - 16)
+        size.height = min(size.height, vis.height - 16)
+        var origin: NSPoint
+        if let a = anchor {
+            let x = a.midX - size.width / 2
+            if isField, a.height < 160, a.minY - 8 - size.height >= vis.minY {
+                origin = NSPoint(x: x, y: a.minY - 8 - size.height)          // under the field
+            } else if isField, a.height < 160, a.maxY + 8 + size.height <= vis.maxY {
+                origin = NSPoint(x: x, y: a.maxY + 8)                        // above it
+            } else {
+                origin = NSPoint(x: x, y: max(a.minY, vis.minY) + 28)        // inside, near the bottom
+            }
+        } else {
+            origin = NSPoint(x: vis.midX - size.width / 2, y: vis.midY - size.height / 2)
+        }
+        origin.x = max(vis.minX + 8, min(origin.x, vis.maxX - 8 - size.width))
+        origin.y = max(vis.minY + 8, min(origin.y, vis.maxY - 8 - size.height))
+        panel.setFrame(NSRect(origin: origin, size: size).integral, display: true)
     }
 }
 

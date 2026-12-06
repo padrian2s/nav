@@ -280,7 +280,7 @@ enum SettingsPane: String, CaseIterable {
         case .general: "Startup, the macOS Dock and remote desktops."
         case .windows: "The window switcher with live previews."
         case .dock: "The Dock that pops up next to the cursor."
-        case .composer: "Writing prompts for Claude Code in iTerm2, with AI rewriting."
+        case .composer: "Prompts for Claude Code in iTerm2, and text for any app, with AI rewriting."
         case .shortcuts: "Global shortcuts and the four app keys."
         case .border: "The line around the ⌘⇧E popup."
         }
@@ -705,6 +705,21 @@ struct SettingsView: View {
                     }
                 }
                 note("All three can also be switched in the composer's second row: ⌘1–5 kind, ⌥1–5 size (⌘− / ⌘= one step), ⌘⇧1–3 area. ⌘I enhances, ⌥↵ enhances and sends, ⌘K rewrites the selected text.")
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                header("OTHER APPS")
+                card {
+                    row {
+                        described("Kind of text", "⇧⌘Space outside iTerm2 opens the composer by the focused field; ↵ puts the text there, nothing is sent.")
+                    } trailing: {
+                        segmented($model.config.composer.generalPreset, Enhancer.generalPresets.map { ($0.1, $0.0) })
+                    }
+                    separator
+                    row(vertical: 11) {
+                        described("Write in", "Empty keeps the draft's own language.")
+                    } trailing: { textField($model.config.composer.generalLanguage, "Same as the draft") }
+                }
+                note("Select text in any field first to rework it: ↵ replaces the selection.")
             }
             VStack(alignment: .leading, spacing: 8) {
                 header("SIZE")
