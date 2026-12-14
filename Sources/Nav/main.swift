@@ -35,7 +35,6 @@ func toggleClaudeBoard() { dock.hide(); windows.hide(); claudeBoard.toggle() }
 func toggleComposer() { dock.hide(); windows.hide(); claudeBoard.hide(); composer.toggleFromShortcut() }
 
 let menuBar = MenuBar(windows: toggleWindows, dock: toggleDock, claude: toggleClaudeBoard, composer: toggleComposer)
-let systemStatsItem = SystemStatsItem()
 Updater.shared.startChecking()
 
 /// ⌘Tab: opens the windows view; pressed again while it's open, ⌘Tab / ⌘⇧Tab go to the next / previous app.
