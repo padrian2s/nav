@@ -215,7 +215,10 @@ enum Enhancer {
     static func enhance(_ text: String, general: Bool = false, completion: @escaping (Result<String, Error>) -> Void) {
         let cfg = Config.current.composer
         let system = general ? generalSystemPrompt(cfg, inputWords: words(text)) : systemPrompt(cfg, inputWords: words(text))
-        complete(system: system, user: text, temperature: temperature(cfg), completion: completion)
+        let polish = general && cfg.generalPreset == "polish"
+        complete(system: system, user: text, temperature: polish ? 0.2 : temperature(cfg)) { result in
+            completion(polish ? result.map(polishedText) : result)
+        }
     }
 
     /// Rewrites only `selection` (a part of `text`) as `instruction` says; returns the new selection.
@@ -930,9 +933,12 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         presetControl.selectedSegment = presetList.firstIndex { $0.0 == preset } ?? 0
         levelControl.selectedSegment = Enhancer.levels.firstIndex { $0.0 == cfg.enhanceLevel } ?? 2
         focusControl.selectedSegment = Composer.focuses.firstIndex { $0.0 == cfg.enhanceFocus } ?? 2
-        // grammar fixes don't depend on the kind or the area
-        for control in [presetControl, focusControl] {
-            control.isEnabled = cfg.enhanceLevel != "fix"
+        // Grammar fixes don't depend on the kind or the area; Polish (other apps) has no size.
+        let polish = general != nil && cfg.generalPreset == "polish"
+        presetControl.isEnabled = general != nil || cfg.enhanceLevel != "fix"
+        focusControl.isEnabled = cfg.enhanceLevel != "fix"
+        levelControl.isEnabled = !polish
+        for control in [presetControl, focusControl, levelControl] {
             control.alphaValue = control.isEnabled ? 1 : 0.4   // the drawn labels don't dim by themselves
         }
         updateBudget()
@@ -941,7 +947,8 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private func updateBudget() {
         let cfg = Config.current.composer
         let w = Enhancer.words(textView.string)
-        budgetLabel.stringValue = Enhancer.wordBudget(level: cfg.enhanceLevel, inputWords: w)
+        let polish = general != nil && cfg.generalPreset == "polish"
+        budgetLabel.stringValue = (polish ? nil : Enhancer.wordBudget(level: cfg.enhanceLevel, inputWords: w))
             .map { "\(w) → ≤ \($0) words" } ?? "\(w) words, same length"
         layoutHeader()
     }
@@ -1077,6 +1084,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         let id = presetList[max(presetControl.selectedSegment, 0)].0
         if general != nil { config.composer.generalPreset = id } else { config.composer.enhancePreset = id }
         config.save()
+        syncEnhanceOptions()
         panel.makeFirstResponder(textView)
     }
 
@@ -1328,7 +1336,13 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
             case .success(let out):
                 let before = Enhancer.words(text)
                 self.replaceUndoably(with: out)
-                self.hint.stringValue = "✦ \(before) → \(Enhancer.words(out)) words   ⌘Z undo"
+                if self.general != nil, Config.current.composer.generalPreset == "polish" {
+                    let n = Enhancer.lastEdits.count
+                    self.hint.stringValue = n == 0 ? "✦ Nothing to polish" : "✦ Polished: \(n) change\(n == 1 ? "" : "s")   ⌘Z undo"
+                    self.hint.toolTip = Enhancer.lastEdits.joined(separator: "\n")
+                } else {
+                    self.hint.stringValue = "✦ \(before) → \(Enhancer.words(out)) words   ⌘Z undo"
+                }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
                     if self?.enhancing == false { self?.hint.stringValue = Self.defaultHint }
                 }

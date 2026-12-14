@@ -93,7 +93,8 @@ enum GeneralInsert {
 
 extension Enhancer {
     /// The kinds of text the composer writes in other apps: id, label, what it's for.
-    static let generalPresets = [("prompt", "Prompt", "A prompt for an AI chat: ChatGPT, Claude, Gemini"),
+    static let generalPresets = [("polish", "Polish", "Grammar and clarity: natural, precise wording; same meaning, same length"),
+                                 ("prompt", "Prompt", "A prompt for an AI chat: ChatGPT, Claude, Gemini"),
                                  ("message", "Message", "A chat message: Slack, Teams, WhatsApp"),
                                  ("email", "Email", "An email: greeting, body, sign-off"),
                                  ("text", "Text", "Any text, clearer and better written, in the same form")]
@@ -103,6 +104,7 @@ extension Enhancer {
         let languageRule = language.isEmpty
             ? "Write in the same language as the draft; do not translate it."
             : "Write in \(language); if the draft is in another language, translate it faithfully."
+        if cfg.generalPreset == "polish" { return polishPrompt(languageRule) }
         guard let budget = wordBudget(level: cfg.enhanceLevel, inputWords: inputWords) else {
             return """
             You are a copy editor. Fix only spelling, grammar, punctuation, capitalization and obvious typos.
@@ -135,6 +137,56 @@ extension Enhancer {
 
         Output only the rewritten text.
         """
+    }
+
+    /// Polish: what a careful editor (or a native speaker) would change, and nothing more.
+    private static func polishPrompt(_ languageRule: String) -> String {
+        """
+        You are a professional editor. Polish the text so it reads as if a careful, fluent native speaker wrote it: \
+        correct, clear, precise and natural.
+
+        Go through it phrase by phrase:
+        - Fix grammar, spelling, punctuation and capitalization.
+        - Find the precise word for the context: a vague or too-weak verb (think, do, make, get), a noun that \
+        overstates or misses (a word that is too dramatic or too casual for the situation), a wrong preposition.
+        - Rewrite awkward, literal or unidiomatic phrasing into the natural expression; drop redundant words \
+        (e.g. "discuss about the budget" → "discuss the budget"; "return back" → "return"; \
+        "a very unique chance" → "a unique opportunity").
+        Most drafts have several such spots: improve each one. Leave a sentence untouched only if no fluent editor \
+        would change a word of it.
+
+        Keep:
+        - the meaning, the tone, how formal it is, the order, the paragraphs and line breaks;
+        - about the same length: add nothing (no new ideas, facts, greetings, sign-offs, explanations) and remove \
+        nothing that carries meaning;
+        - names, numbers, dates, links, code and image placeholders such as [Image #1] exactly as written.
+        - \(languageRule)
+
+        Answer in exactly this form:
+        <edits>
+        one line per spot you change: "original phrase" → "better phrase" (why, in a few words)
+        </edits>
+        <polished>
+        the whole polished text
+        </polished>
+        """
+    }
+
+    /// The text inside <polished>…</polished>; the whole answer if the model didn't use the tags.
+    /// The "original → better (why)" lines of the last Polish, shown in the hint's tooltip.
+    nonisolated(unsafe) static var lastEdits: [String] = []
+
+    static func polishedText(_ answer: String) -> String {
+        if let a = answer.range(of: "<edits>"), let b = answer.range(of: "</edits>"), a.upperBound <= b.lowerBound {
+            lastEdits = answer[a.upperBound..<b.lowerBound].split(separator: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        } else {
+            lastEdits = []
+        }
+        guard let start = answer.range(of: "<polished>") else { return answer }
+        let rest = answer[start.upperBound...]
+        let end = rest.range(of: "</polished>")?.lowerBound ?? rest.endIndex
+        return rest[..<end].trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func generalKindName(_ kind: String) -> String {
