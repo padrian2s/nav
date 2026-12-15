@@ -125,16 +125,19 @@ enum ClaudeStore {
         if parsed.transcript.isEmpty { parsed = parse(lines(of: url, fromEnd: 12 * 1024 * 1024)) }
         var (custom, ai, lastPrompt, cwd, transcript) = parsed
         guard !transcript.isEmpty else { return nil }    // headless runs, empty sessions
-        if custom == nil || cwd == nil {
-            for line in lines(of: url, fromStart: 64 * 1024) {
-                if cwd == nil, line.contains("\"cwd\""), let d = json(line) { cwd = d["cwd"] as? String }
-                if custom == nil, ai == nil, line.contains("\"ai-title\""), let d = json(line) { ai = d["aiTitle"] as? String }
-            }
+        // The folder it started in: `claude --resume` looks for the session there (the project
+        // folder), even when the conversation later moved into a subfolder.
+        var start: String?
+        for line in lines(of: url, fromStart: 256 * 1024) {
+            if start == nil, line.contains("\"cwd\""), let d = json(line) { start = d["cwd"] as? String }
+            if custom == nil, ai == nil, line.contains("\"ai-title\""), let d = json(line) { ai = d["aiTitle"] as? String }
+            if start != nil && (custom != nil || ai != nil) { break }
         }
+        cwd = start ?? cwd
         let title = [custom, ai, lastPrompt.map { String($0.prefix(80)) }].compactMap { $0 }
             .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? "Untitled"
         transcript = Array(transcript.suffix(120))
-        return SavedSession(id: id, account: account, file: url, cwd: cwd ?? "~", title: title,
+        return SavedSession(id: id, account: account, file: url, cwd: cwd ?? NSHomeDirectory(), title: title,
                             updated: updated, transcript: transcript)
     }
 

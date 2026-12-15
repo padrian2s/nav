@@ -137,7 +137,11 @@ final class ClaudeBoardState: ObservableObject {
         guard !sessions.isEmpty else { return }
         let i = sessions.firstIndex { $0.id == selected } ?? (delta > 0 ? -1 : sessions.count)
         selected = sessions[(i + delta + sessions.count) % sessions.count].id
+        scrollTarget = selected
     }
+
+    /// Set by the keyboard only: hovering a half-hidden row must not scroll the list under the mouse.
+    @Published var scrollTarget: String?
 
     func cycleFilter(_ delta: Int) {
         let options: [String?] = [nil] + accounts.map(\.folder)
@@ -208,7 +212,7 @@ struct ClaudeBoardView: View {
                                 }
                             }
                         }
-                        .onChange(of: state.selected) { _, id in
+                        .onChange(of: state.scrollTarget) { _, id in
                             if let id { withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(id) } }
                         }
                     }
@@ -646,7 +650,7 @@ final class ClaudeBoardController {
         case 124, 125: state.move(1)                           // →, ↓
         case 36, 76:                                           // Return, Enter
             if let s = state.current { open(s) }
-        case let code where numberRowKeys[code] != nil:        // 1…9, 0
+        case let code where numberRowKeys[code] != nil && state.query.isEmpty:   // 1…9, 0
             let i = numberRowKeys[code]!
             if state.sessions.indices.contains(i) { open(state.sessions[i]) }
         default:
