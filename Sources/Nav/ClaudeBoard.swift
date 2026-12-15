@@ -72,11 +72,15 @@ struct ClaudeSession: Identifiable {
         }.map { String($0.trimmingCharacters(in: .whitespaces).dropFirst()).trimmingCharacters(in: .whitespaces) }
     }
 
+    /// Last activity: when the conversation file last changed, or the claude process's own clock.
+    var updated: Date? { [saved?.updated, live?.updated].compactMap { $0 }.max() }
+
+    /// Every word in the name, folder, account or the conversation itself (the screen of an open one).
     func matches(_ query: String) -> Bool {
         guard !query.isEmpty else { return true }
-        return query.lowercased().split(separator: " ").allSatisfy { word in
-            [name, cwd ?? "", account?.label ?? ""].contains { $0.lowercased().contains(word) }
-        }
+        let hay = [name, cwd ?? "", account?.label ?? "", saved?.haystack ?? "", screen]
+            .joined(separator: "\n").lowercased()
+        return query.lowercased().split(separator: " ").allSatisfy { hay.contains($0) }
     }
 }
 
@@ -90,6 +94,13 @@ final class ClaudeBoardState: ObservableObject {
     /// Account filter by config folder; nil = all.
     @Published var filter: String? { didSet { update() } }
     @Published var query = "" { didSet { update() } }
+    /// Saved sessions of the last `period` days; 0 = all of them.
+    @Published var period = 0 { didSet { update() } }
+    /// "open", "saved" or "" for both.
+    @Published var kind = "" { didSet { update() } }
+    @Published var loadingSaved = false
+    static let periods = [(1, "Today"), (7, "7 days"), (30, "30 days"), (0, "All")]
+    static let kinds = [("", "All"), ("open", "Open"), ("saved", "Saved")]
     /// The name being typed, while renaming the selected session.
     @Published var renaming: String?
     @Published var message: String?
@@ -100,7 +111,7 @@ final class ClaudeBoardState: ObservableObject {
     private var saved: [SavedSession] = []
 
     func setOpen(_ new: [ClaudeSession]) {
-        open = [ClaudeState.waiting, .background, .working].flatMap { s in new.filter { $0.state == s } }
+        open = new
         update()
     }
 
@@ -109,11 +120,21 @@ final class ClaudeBoardState: ObservableObject {
         update()
     }
 
-    /// Open ones first (your turn, then agents in the background, then working), then saved ones,
-    /// newest first. A saved conversation that is open in a tab shows only as that tab.
+    /// Open ones first, then saved ones, each newest first. A saved conversation that is open
+    /// in a tab shows only as that tab (with the saved file's time and text).
     private func update() {
-        let openIds = Set(open.compactMap(\.sessionId))
-        let all = open + saved.filter { !openIds.contains($0.id) }.map(ClaudeSession.init(saved:))
+        let byId = Dictionary(saved.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let openNow = open.map { s -> ClaudeSession in
+            var s = s
+            if let id = s.sessionId { s.saved = byId[id] }
+            return s
+        }
+        let openIds = Set(openNow.compactMap(\.sessionId))
+        let since = period > 0 ? Calendar.current.startOfDay(for: Date()).addingTimeInterval(-Double(period - 1) * 86400) : .distantPast
+        let newest: (ClaudeSession, ClaudeSession) -> Bool = { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
+        let all = (kind == "saved" ? [] : openNow.sorted(by: newest))
+            + (kind == "open" ? [] : saved.filter { !openIds.contains($0.id) && $0.updated >= since }
+                .map(ClaudeSession.init(saved:)).sorted(by: newest))
         sessions = all.filter { s in
             (filter == nil || s.account?.folder == filter || (s.account == nil && s.isOpen)) && s.matches(query)
         }
@@ -142,6 +163,11 @@ final class ClaudeBoardState: ObservableObject {
 
     /// Set by the keyboard only: hovering a half-hidden row must not scroll the list under the mouse.
     @Published var scrollTarget: String?
+
+    func cycleKind() {
+        let i = Self.kinds.firstIndex { $0.0 == kind } ?? 0
+        kind = Self.kinds[(i + 1) % Self.kinds.count].0
+    }
 
     func cycleFilter(_ delta: Int) {
         let options: [String?] = [nil] + accounts.map(\.folder)
@@ -174,7 +200,7 @@ struct ClaudeMetrics {
     let previewHeight: CGFloat = 560
     let spacing: CGFloat = 16
     let padding: CGFloat = 22
-    let headerHeight: CGFloat = 34
+    let headerHeight: CGFloat = 70
     let footerHeight: CGFloat = 34
 
     func contentSize(_ count: Int) -> CGSize {
@@ -194,12 +220,16 @@ struct ClaudeBoardView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
+            filters
             if state.sessions.isEmpty {
-                Text(!state.loaded ? "Looking for Claude sessions…"
-                     : state.query.isEmpty ? "No Claude Code sessions" : "Nothing matches “\(state.query)”")
-                    .font(.system(size: 13))
-                    .foregroundStyle(Palette.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if !state.loaded || state.loadingSaved {
+                    loadingBox.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Text(!state.query.isEmpty ? "Nothing matches “\(state.query)”" : "No Claude Code sessions here")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Palette.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             } else {
                 HStack(alignment: .top, spacing: m.spacing) {
                     ScrollViewReader { proxy in
@@ -209,6 +239,14 @@ struct ClaudeBoardView: View {
                                     if i == 0 && s.isOpen { section("OPEN IN ITERM2") }
                                     if !s.isOpen && (i == 0 || state.sessions[i - 1].isOpen) { section("RECENT") }
                                     row(s).id(s.id)
+                                }
+                                if state.loadingSaved {
+                                    HStack(spacing: 8) {
+                                        ProgressView().controlSize(.small)
+                                        Text("Loading saved sessions…").font(.system(size: 12))
+                                            .foregroundStyle(Palette.secondary)
+                                    }
+                                    .frame(width: m.listWidth, height: 40)
                                 }
                             }
                         }
@@ -260,8 +298,65 @@ struct ClaudeBoardView: View {
             }
         }
         .padding(.horizontal, m.padding)
-        .frame(height: m.headerHeight + 10, alignment: .bottom)
-        .padding(.bottom, 10)
+        .frame(height: 44, alignment: .bottom)
+        .padding(.bottom, 8)
+    }
+
+    /// Shown while the sessions are read: iTerm2's tabs take ~0.5 s, saved conversations longer the first time.
+    private var loadingBox: some View {
+        VStack(spacing: 12) {
+            ProgressView().controlSize(.regular)
+            Text(state.loaded ? "Loading saved sessions…" : "Looking for Claude sessions…")
+                .font(.system(size: 13, weight: .medium))
+            Text("Open tabs in iTerm2 and saved conversations of every account")
+                .font(.system(size: 11.5))
+                .foregroundStyle(Palette.tertiary)
+        }
+        .foregroundStyle(Palette.secondary)
+        .padding(.horizontal, 34)
+        .padding(.vertical, 24)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.white.opacity(0.75)))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.chipBorder))
+    }
+
+    /// Period and open / saved, and the order (always newest first).
+    private var filters: some View {
+        HStack(spacing: 4) {
+            ForEach(Array(ClaudeBoardState.periods.enumerated()), id: \.offset) { i, p in
+                chip(p.1, key: "⌘\(i + 1)", on: state.period == p.0) { state.period = p.0 }
+            }
+            Rectangle().fill(Palette.chipBorder).frame(width: 1, height: 16).padding(.horizontal, 8)
+            ForEach(ClaudeBoardState.kinds, id: \.0) { k in
+                chip(k.1, key: nil, on: state.kind == k.0) { state.kind = k.0 }
+            }
+            Text("⇧⇥").font(.system(size: 11)).foregroundStyle(Palette.tertiary).padding(.leading, 4)
+            Spacer(minLength: 8)
+            if state.loadingSaved && !state.sessions.isEmpty {
+                ProgressView().controlSize(.mini)
+                Text("Loading…").font(.system(size: 11.5)).foregroundStyle(Palette.tertiary)
+            }
+            Label("Newest first", systemImage: "arrow.down")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Palette.tertiary)
+                .padding(.leading, 6)
+        }
+        .padding(.horizontal, m.padding)
+        .padding(.bottom, 12)
+    }
+
+    private func chip(_ label: String, key: String?, on: Bool, _ action: @escaping () -> Void) -> some View {
+        HStack(spacing: 5) {
+            Text(label).font(.system(size: 12, weight: .semibold))
+            if let key {
+                Text(key).font(.system(size: 10.5, weight: .medium)).opacity(0.6)
+            }
+        }
+        .foregroundStyle(on ? .white : Palette.text)
+        .padding(.horizontal, 10)
+        .frame(height: 24)
+        .background(Capsule().fill(on ? Palette.text.opacity(0.85) : Palette.pill))
+        .contentShape(Capsule())
+        .onTapGesture(perform: action)
     }
 
     private var search: some View {
@@ -347,12 +442,18 @@ struct ClaudeBoardView: View {
                 accountBadge(session.account)
                 if let s = session.state { ClaudeStatusIcon(state: s, size: 11) }
             }
-            Text(statusLine(session))
-                .font(.system(size: 11.5))
-                .foregroundStyle(session.state?.color ?? Palette.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .padding(.leading, key == nil ? 0 : 30)
+            HStack(spacing: 6) {
+                Text(statusLine(session))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(session.state?.color ?? Palette.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                if let d = session.updated {
+                    Text(Self.ago(d)).font(.system(size: 11)).foregroundStyle(Palette.tertiary).lineLimit(1).fixedSize()
+                }
+            }
+            .padding(.leading, key == nil ? 0 : 30)
         }
         .padding(.horizontal, 10)
         .frame(width: m.listWidth, height: m.rowHeight, alignment: .leading)
@@ -373,8 +474,7 @@ struct ClaudeBoardView: View {
         case .background: return session.activity ?? "Agents running"
         case .waiting: return ["Waiting for you", session.activity].compactMap { $0 }.joined(separator: " · ")
         case nil:
-            guard let s = session.saved else { return "" }
-            return "\(s.project) · \(Self.ago(s.updated))"
+            return session.saved?.project ?? ""
         }
     }
 
@@ -466,7 +566,7 @@ struct ClaudeBoardView: View {
         HStack(spacing: 4) {
             ClaudeLegend()
                 .padding(.trailing, 14)
-            Text(["type to search", "⇥ account", "1–0 switch", "↑↓ select", "↵ open", "⌘R rename",
+            Text(["⇥ account", "⇧⇥ open/saved", "⌘1–4 period", "↑↓ / 1–0", "↵ open", "⌘R rename",
                   "⌘C copy command", "esc close"].joined(separator: "  ·  "))
                 .lineLimit(1)
             Spacer(minLength: 0)
@@ -513,24 +613,27 @@ final class ClaudeBoardController {
         state.renaming = nil
         state.message = nil
         state.loaded = false
+        state.loadingSaved = true
+        // On screen at once, with a loading box: the last list of saved sessions if there is one,
+        // then iTerm2's tabs (~0.5 s), then the saved ones again (only changed files are re-read).
+        state.setOpen([])
+        state.setSaved(ClaudeStore.last)
+        let size = panelSize()
+        panel.present(size: size, anchorY: size.height / 2)
+        startBorder()
         Task { @MainActor in
-            // The last list right away, then a fresh one (only changed files are read again).
             let saved = Task.detached { ClaudeStore.recent() }
-            state.setSaved(ClaudeStore.last)
             state.setOpen(await Self.fetchOpen())
             state.loaded = true
-            let size = panelSize()
-            panel.present(size: size, anchorY: size.height / 2)
-            startBorder()
+            guard panel.isVisible else { return }
             refresh?.invalidate()
             refresh = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
                 Task { @MainActor in await self?.reload() }
             }
             let fresh = await saved.value
             guard panel.isVisible else { return }
-            let before = state.sessions.count
             state.setSaved(fresh)
-            if state.sessions.count != before { panel.resize(to: panelSize()) }
+            state.loadingSaved = false
         }
     }
 
@@ -553,7 +656,7 @@ final class ClaudeBoardController {
         let screen = panel.isVisible ? panel.screen
             : NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
         let vf = (screen ?? NSScreen.main!).visibleFrame
-        let content = ClaudeMetrics().contentSize(state.sessions.count)
+        let content = ClaudeMetrics().contentSize(max(state.sessions.count, 12))
         let margin = state.border.margin * 2
         return NSSize(width: min(content.width, vf.width * 0.92) + margin,
                       height: min(content.height, vf.height * 0.85) + margin)
@@ -636,6 +739,8 @@ final class ClaudeBoardController {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "r": if let s = state.current { state.renaming = s.name }
             case "c": copyCommand()
+            case "1", "2", "3", "4":
+                state.period = ClaudeBoardState.periods[Int(event.charactersIgnoringModifiers!)! - 1].0
             default: return false
             }
             return true
@@ -644,7 +749,8 @@ final class ClaudeBoardController {
         switch Int(event.keyCode) {
         case 53:                                               // Esc
             if state.query.isEmpty { hide() } else { state.query = "" }
-        case 48: state.cycleFilter(event.modifierFlags.contains(.shift) ? -1 : 1)   // Tab
+        case 48:                                               // Tab: account, ⇧Tab: open / saved
+            if event.modifierFlags.contains(.shift) { state.cycleKind() } else { state.cycleFilter(1) }
         case 51: if !state.query.isEmpty { state.query.removeLast() }            // Delete
         case 123, 126: state.move(-1)                          // ←, ↑
         case 124, 125: state.move(1)                           // →, ↓

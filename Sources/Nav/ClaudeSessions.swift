@@ -53,6 +53,8 @@ struct SavedSession {
     var updated: Date
     /// The end of the conversation, drawn like Claude's screen ("❯ prompt", "⏺ answer").
     var transcript: [String]
+    /// Title, folder and the end of the conversation in lowercase, for the search.
+    var haystack = ""
 
     var project: String { (cwd as NSString).lastPathComponent }
 }
@@ -65,6 +67,7 @@ struct LiveClaude {
     let name: String?
     let cwd: String?
     let idle: Bool
+    let updated: Date?
 }
 
 enum ClaudeStore {
@@ -75,7 +78,7 @@ enum ClaudeStore {
 
     /// The most recently used conversations of every account, newest first. Reads only the end
     /// of each file (they grow to many MB), and only files that changed since the last call.
-    static func recent(days: Int = 45, perAccount: Int = 80) -> [SavedSession] {
+    static func recent(days: Int = 365, perAccount: Int = 250) -> [SavedSession] {
         let fm = FileManager.default
         let since = Date().addingTimeInterval(-Double(days) * 86400)
         var result: [SavedSession] = []
@@ -137,8 +140,10 @@ enum ClaudeStore {
         let title = [custom, ai, lastPrompt.map { String($0.prefix(80)) }].compactMap { $0 }
             .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? "Untitled"
         transcript = Array(transcript.suffix(120))
-        return SavedSession(id: id, account: account, file: url, cwd: cwd ?? NSHomeDirectory(), title: title,
-                            updated: updated, transcript: transcript)
+        var session = SavedSession(id: id, account: account, file: url, cwd: cwd ?? NSHomeDirectory(), title: title,
+                                   updated: updated, transcript: transcript)
+        session.haystack = ([title, session.cwd] + transcript).joined(separator: "\n").lowercased()
+        return session
     }
 
     private static func parse(_ tail: [Substring])
@@ -274,7 +279,8 @@ enum ClaudeStore {
                 if let old = result[String(f[1])], old.pid > pid { break }
                 result[String(f[1])] = LiveClaude(pid: pid, account: account, sessionId: id,
                                                   name: o["name"] as? String, cwd: o["cwd"] as? String,
-                                                  idle: (o["status"] as? String ?? "idle") == "idle")
+                                                  idle: (o["status"] as? String ?? "idle") == "idle",
+                                                  updated: (o["updatedAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) })
                 break
             }
         }
