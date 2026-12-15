@@ -262,13 +262,14 @@ final class SettingsWindowController {
 }
 
 enum SettingsPane: String, CaseIterable {
-    case general, windows, dock, composer, shortcuts, border
+    case general, windows, dock, claude, composer, shortcuts, border
 
     var title: String {
         switch self {
         case .general: "General"
         case .windows: "Windows view"
         case .dock: "Dock"
+        case .claude: "Claude sessions"
         case .composer: "Prompt Composer"
         case .shortcuts: "Shortcuts"
         case .border: "Popup border"
@@ -280,6 +281,7 @@ enum SettingsPane: String, CaseIterable {
         case .general: "Startup, the macOS Dock and remote desktops."
         case .windows: "The window switcher with live previews."
         case .dock: "The Dock that pops up next to the cursor."
+        case .claude: "Open and saved Claude Code sessions of every account."
         case .composer: "Prompts for Claude Code in iTerm2, and text for any app, with AI rewriting."
         case .shortcuts: "Global shortcuts and the four app keys."
         case .border: "The line around the ⌘⇧E popup."
@@ -292,6 +294,7 @@ enum SettingsPane: String, CaseIterable {
         case .windows: config.shortcut(.windows)?.label ?? ""
         case .dock: config.shortcut(.dock)?.label ?? ""
         case .composer: config.shortcut(.composer)?.label ?? ""
+        case .claude: config.shortcut(.claude)?.label ?? ""
         default: ""
         }
     }
@@ -420,6 +423,7 @@ struct SettingsView: View {
         case .general: general
         case .windows: windowsPane
         case .dock: dockPane
+        case .claude: claudePane
         case .composer: composerPane
         case .shortcuts: shortcutsPane
         case .border: borderPane
@@ -630,6 +634,34 @@ struct SettingsView: View {
             .strokeBorder(selected ? SettingsTheme.accent : t.cardRing, lineWidth: selected ? 2 : 0.5))
         .contentShape(Rectangle())
         .onTapGesture { model.config.dockPosition = placement.rawValue }
+    }
+
+    private func account(_ folder: String) -> Binding<Config.ClaudeAccountConfig> {
+        Binding(get: { model.config.claudeAccounts[folder] ?? Config.ClaudeAccountConfig() },
+                set: { model.config.claudeAccounts[folder] = $0 })
+    }
+
+    private var claudePane: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            ForEach(ClaudeAccount.all, id: \.folder) { a in
+                VStack(alignment: .leading, spacing: 8) {
+                    header("~/" + a.folder)
+                    card {
+                        row(vertical: 11) {
+                            described("Name", "Shown on its sessions in the board.")
+                        } trailing: { textField(account(a.folder).label, ClaudeAccount.defaultLabel(a.folder)) }
+                        separator
+                        row(vertical: 11) {
+                            described("Resume command", "Runs in a new iTerm2 tab for a saved session.")
+                        } trailing: {
+                            TextField(a.defaultResume, text: account(a.folder).resume)
+                                .textFieldStyle(.roundedBorder).font(.system(size: 12, design: .monospaced)).frame(width: 330)
+                        }
+                    }
+                }
+            }
+            note("Every ~/.claude-* folder (CLAUDE_CONFIG_DIR) with saved sessions is an account. In the resume command {id} is the session, {cwd} its folder and {dir} the account folder; empty uses the default. On the board: type to search, ⇥ switches the account, ⌘R renames, ⌘C copies the resume command.")
+        }
     }
 
     private var composerPane: some View {

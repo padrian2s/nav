@@ -1,49 +1,132 @@
 import AppKit
 import SwiftUI
 
-/// A Claude Code session in an iTerm2 tab and what its screen shows.
+/// A Claude Code session: running in an iTerm2 tab, or saved in one of the accounts' folders.
 struct ClaudeSession: Identifiable {
-    let tab: TabInfo
-    let screen: String
-    var id: String { tab.id }
-    var state: ClaudeState { tab.claude ?? .waiting }
+    var tab: TabInfo?
+    var screen = ""
+    var tty = ""
+    var live: LiveClaude?
+    var saved: SavedSession?
+
+    init(tab: TabInfo, screen: String, tty: String) {
+        self.tab = tab
+        self.screen = screen
+        self.tty = tty
+    }
+
+    init(saved: SavedSession) { self.saved = saved }
+
+    /// Two tabs can show one conversation (claude --continue), so open ones go by tab.
+    var id: String { tab?.id ?? "s-" + (saved?.id ?? "") }
+    var isOpen: Bool { tab != nil }
+    var sessionId: String? { live?.sessionId ?? saved?.id }
+    /// From the title's status sign; Claude Code versions without it: from the session file
+    /// (busy / idle) and, while idle, agents still running at the bottom of the screen.
+    var state: ClaudeState? {
+        guard let tab else { return nil }
+        if let s = tab.claude { return s }
+        guard let live else { return .waiting }
+        if !live.idle { return .working }
+        return ClaudeState.backgroundWork(in: screen) != nil ? .background : .waiting
+    }
+    var account: ClaudeAccount? { live?.account ?? saved?.account }
+    var cwd: String? { live?.cwd ?? saved?.cwd }
+
+    var name: String {
+        if let n = live?.name, !n.isEmpty { return n }
+        if let s = saved { return s.title }
+        guard let t = tab?.displayTitle else { return "" }
+        return t.hasSuffix(" (claude)") ? String(t.dropLast(9)) : t
+    }
 
     /// The conversation part of the screen: without Claude's input box and status
-    /// lines at the bottom, and without blank lines.
+    /// lines at the bottom, and without blank lines. Saved sessions: their last messages.
     var preview: [String] {
+        guard tab != nil else { return saved?.transcript ?? [] }
         var lines = screen.components(separatedBy: "\n").map { $0.replacingOccurrences(of: "\u{0}", with: "") }
         let separators = lines.indices.filter { lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("──") }
         if separators.count >= 2 { lines = Array(lines[..<separators[separators.count - 2]]) }
         return lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     }
 
+    /// Claude's input box holds nothing: what's between the last two "──" lines is a bare "❯".
+    var inputIsEmpty: Bool {
+        let lines = screen.components(separatedBy: "\n")
+        let separators = lines.indices.filter { lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("──") }
+        guard separators.count >= 2 else { return false }
+        let box = lines[(separators[separators.count - 2] + 1)..<separators[separators.count - 1]]
+            .map { $0.replacingOccurrences(of: "\u{0}", with: "").trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return box == ["❯"] || box == [">"]
+    }
+
     /// Claude's status line: "Mulling… (1m 38s · ↓ 6.3k tokens)" while working,
     /// "Crunched for 1m 42s · done 6:56 PM" once done.
     var activity: String? {
+        guard let state else { return nil }
         if state == .background { return ClaudeState.backgroundWork(in: screen) }
         return preview.last { line in
             let t = line.trimmingCharacters(in: .whitespaces)
             return "✳✶✻✽✢·*".contains(t.first ?? " ") && (t.contains("…") || t.contains(" for "))
         }.map { String($0.trimmingCharacters(in: .whitespaces).dropFirst()).trimmingCharacters(in: .whitespaces) }
     }
+
+    func matches(_ query: String) -> Bool {
+        guard !query.isEmpty else { return true }
+        return query.lowercased().split(separator: " ").allSatisfy { word in
+            [name, cwd ?? "", account?.label ?? ""].contains { $0.lowercased().contains(word) }
+        }
+    }
 }
 
 final class ClaudeBoardState: ObservableObject {
-    @Published var sessions: [ClaudeSession] = []
+    @Published private(set) var sessions: [ClaudeSession] = []
     @Published var loaded = false
     @Published var selected: String?
     @Published var border = Config.BorderConfig()
     @Published var borderOpacity: Double = 0
     @Published var borderLive = false
+    /// Account filter by config folder; nil = all.
+    @Published var filter: String? { didSet { update() } }
+    @Published var query = "" { didSet { update() } }
+    /// The name being typed, while renaming the selected session.
+    @Published var renaming: String?
+    @Published var message: String?
+    var accounts: [ClaudeAccount] = []
     var onFocus: (ClaudeSession) -> Void = { _ in }
 
-    /// Your turn first (they need you), then agents in the background, then working.
-    func setSessions(_ new: [ClaudeSession]) {
-        sessions = [ClaudeState.waiting, .background, .working].flatMap { s in new.filter { $0.state == s } }
+    private var open: [ClaudeSession] = []
+    private var saved: [SavedSession] = []
+
+    func setOpen(_ new: [ClaudeSession]) {
+        open = [ClaudeState.waiting, .background, .working].flatMap { s in new.filter { $0.state == s } }
+        update()
+    }
+
+    func setSaved(_ new: [SavedSession]) {
+        saved = new
+        update()
+    }
+
+    /// Open ones first (your turn, then agents in the background, then working), then saved ones,
+    /// newest first. A saved conversation that is open in a tab shows only as that tab.
+    private func update() {
+        let openIds = Set(open.compactMap(\.sessionId))
+        let all = open + saved.filter { !openIds.contains($0.id) }.map(ClaudeSession.init(saved:))
+        sessions = all.filter { s in
+            (filter == nil || s.account?.folder == filter || (s.account == nil && s.isOpen)) && s.matches(query)
+        }
         if !sessions.contains(where: { $0.id == selected }) { selected = sessions.first?.id }
     }
 
+    func updateSaved(_ id: String, title: String) {
+        if let i = saved.firstIndex(where: { $0.id == id }) { saved[i].title = title }
+        update()
+    }
+
     var current: ClaudeSession? { sessions.first { $0.id == selected } ?? sessions.first }
+    var openCount: Int { sessions.filter(\.isOpen).count }
 
     func shortcut(for id: String) -> String? {
         guard let i = sessions.firstIndex(where: { $0.id == id }), i < 10 else { return nil }
@@ -55,10 +138,32 @@ final class ClaudeBoardState: ObservableObject {
         let i = sessions.firstIndex { $0.id == selected } ?? (delta > 0 ? -1 : sessions.count)
         selected = sessions[(i + delta + sessions.count) % sessions.count].id
     }
+
+    func cycleFilter(_ delta: Int) {
+        let options: [String?] = [nil] + accounts.map(\.folder)
+        let i = options.firstIndex { $0 == filter } ?? 0
+        filter = options[(i + delta + options.count) % options.count]
+    }
+
+    func flash(_ text: String) {
+        message = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            if self?.message == text { self?.message = nil }
+        }
+    }
+}
+
+extension ClaudeAccount {
+    /// One color per account, by its place in the list.
+    var color: Color {
+        let all = ClaudeAccount.all.map(\.folder)
+        let palette = [Color(rgb: 0x2F72E0), Color(rgb: 0xC2410C), Color(rgb: 0x7C3AED), Color(rgb: 0x0F8A5F)]
+        return palette[(all.firstIndex(of: folder) ?? 0) % palette.count]
+    }
 }
 
 struct ClaudeMetrics {
-    let listWidth: CGFloat = 330
+    let listWidth: CGFloat = 340
     let rowHeight: CGFloat = 58
     let rowSpacing: CGFloat = 6
     let previewWidth: CGFloat = 820
@@ -70,14 +175,14 @@ struct ClaudeMetrics {
 
     func contentSize(_ count: Int) -> CGSize {
         let n = CGFloat(max(count, 1))
-        let list = n * rowHeight + (n - 1) * rowSpacing
+        let list = n * rowHeight + (n - 1) * rowSpacing + 40
         return CGSize(width: padding * 2 + listWidth + spacing + previewWidth,
                       height: headerHeight + max(list, previewHeight) + padding * 2 + footerHeight)
     }
 }
 
-/// ⌥⌘E: every Claude Code session in iTerm2 in a list, and the hovered / selected one's
-/// screen in a big terminal next to it.
+/// ⌥⌘E: Claude Code sessions of every account: the ones open in iTerm2 and the recent saved
+/// ones, in a list, and the selected one's screen (or last messages) in a big terminal next to it.
 struct ClaudeBoardView: View {
     @ObservedObject var state: ClaudeBoardState
     private let m = ClaudeMetrics()
@@ -86,15 +191,25 @@ struct ClaudeBoardView: View {
         VStack(spacing: 0) {
             header
             if state.sessions.isEmpty {
-                Text(state.loaded ? "No Claude Code sessions in iTerm2" : "Looking for Claude sessions…")
+                Text(!state.loaded ? "Looking for Claude sessions…"
+                     : state.query.isEmpty ? "No Claude Code sessions" : "Nothing matches “\(state.query)”")
                     .font(.system(size: 13))
                     .foregroundStyle(Palette.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 HStack(alignment: .top, spacing: m.spacing) {
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(spacing: m.rowSpacing) {
-                            ForEach(state.sessions) { row($0) }
+                    ScrollViewReader { proxy in
+                        ScrollView(.vertical, showsIndicators: false) {
+                            LazyVStack(alignment: .leading, spacing: m.rowSpacing) {
+                                ForEach(Array(state.sessions.enumerated()), id: \.element.id) { i, s in
+                                    if i == 0 && s.isOpen { section("OPEN IN ITERM2") }
+                                    if !s.isOpen && (i == 0 || state.sessions[i - 1].isOpen) { section("RECENT") }
+                                    row(s).id(s.id)
+                                }
+                            }
+                        }
+                        .onChange(of: state.selected) { _, id in
+                            if let id { withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(id) } }
                         }
                     }
                     .frame(width: m.listWidth)
@@ -131,11 +246,47 @@ struct ClaudeBoardView: View {
                 let n = state.sessions.filter { $0.state == s }.count
                 if n > 0 { count(n, s) }
             }
-            Spacer()
+            Spacer(minLength: 12)
+            search
+            if state.accounts.count > 1 {
+                HStack(spacing: 4) {
+                    filterChip(nil, "All")
+                    ForEach(state.accounts, id: \.folder) { filterChip($0.folder, $0.label, $0.color) }
+                }
+            }
         }
         .padding(.horizontal, m.padding)
         .frame(height: m.headerHeight + 10, alignment: .bottom)
         .padding(.bottom, 10)
+    }
+
+    private var search: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "magnifyingglass").font(.system(size: 11))
+            Text(state.query.isEmpty ? "Type to search" : state.query)
+                .font(.system(size: 12.5))
+                .foregroundStyle(state.query.isEmpty ? Palette.tertiary : Palette.text)
+                .lineLimit(1)
+        }
+        .foregroundStyle(Palette.secondary)
+        .padding(.horizontal, 9)
+        .frame(minWidth: 150, alignment: .leading)
+        .frame(height: 24)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(.white.opacity(0.8)))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Palette.chipBorder))
+    }
+
+    private func filterChip(_ folder: String?, _ label: String, _ color: Color = Palette.text) -> some View {
+        let on = state.filter == folder
+        return Text(label)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(on ? .white : color)
+            .padding(.horizontal, 10)
+            .frame(height: 24)
+            .background(Capsule().fill(on ? color : color.opacity(0.1)))
+            .contentShape(Capsule())
+            .onTapGesture { state.filter = folder }
+            .help("⇥ switches the account")
     }
 
     private func count(_ n: Int, _ s: ClaudeState) -> some View {
@@ -150,83 +301,150 @@ struct ClaudeBoardView: View {
         .background(Capsule().fill(s.color.opacity(0.14)))
     }
 
+    private func section(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 10.5, weight: .bold))
+            .foregroundStyle(Palette.tertiary)
+            .padding(.leading, 4)
+            .padding(.top, 4)
+    }
+
+    private func accountBadge(_ account: ClaudeAccount?) -> some View {
+        Group {
+            if let account, state.accounts.count > 1 {
+                Text(account.label)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(account.color)
+                    .padding(.horizontal, 6)
+                    .frame(height: 17)
+                    .background(Capsule().fill(account.color.opacity(0.12)))
+            }
+        }
+    }
+
     /// Hovering a row shows its screen in the big preview; it stays there when the mouse leaves.
     private func row(_ session: ClaudeSession) -> some View {
         let on = state.selected == session.id
+        let key = state.shortcut(for: session.id)
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                if let key = state.shortcut(for: session.id) {
+                if let key {
                     Text(key)
                         .font(.system(size: 12, weight: .bold))
                         .frame(minWidth: 22, minHeight: 22)
                         .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(.white))
                         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Palette.chipBorder))
                 }
-                Text(title(session))
+                Text(session.name)
                     .font(.system(size: 13, weight: .semibold))
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 4)
-                ClaudeStatusPill(state: session.state)
+                accountBadge(session.account)
+                if let s = session.state { ClaudeStatusIcon(state: s, size: 11) }
             }
             Text(statusLine(session))
                 .font(.system(size: 11.5))
-                .foregroundStyle(session.state.color)
+                .foregroundStyle(session.state?.color ?? Palette.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .padding(.leading, state.shortcut(for: session.id) == nil ? 0 : 30)
+                .padding(.leading, key == nil ? 0 : 30)
         }
         .padding(.horizontal, 10)
         .frame(width: m.listWidth, height: m.rowHeight, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(on ? Palette.selected : Palette.list))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(session.state.color.opacity(session.state == .waiting ? 0.7 : 0), lineWidth: 1.5)
+                .strokeBorder((session.state?.color ?? .clear).opacity(session.state == .waiting ? 0.7 : 0), lineWidth: 1.5)
         )
         .contentShape(Rectangle())
-        .onHover { inside in if inside { state.selected = session.id } }
+        .onHover { inside in if inside && state.renaming == nil { state.selected = session.id } }
         .onTapGesture { state.onFocus(session) }
-        .help(session.tab.displayTitle)
+        .help(session.cwd ?? session.name)
     }
 
     private func statusLine(_ session: ClaudeSession) -> String {
         switch session.state {
-        case .working: session.activity ?? "Working…"
-        case .background: session.activity ?? "Agents running"
-        case .waiting: ["Waiting for you", session.activity].compactMap { $0 }.joined(separator: " · ")
+        case .working: return session.activity ?? "Working…"
+        case .background: return session.activity ?? "Agents running"
+        case .waiting: return ["Waiting for you", session.activity].compactMap { $0 }.joined(separator: " · ")
+        case nil:
+            guard let s = session.saved else { return "" }
+            return "\(s.project) · \(Self.ago(s.updated))"
         }
     }
 
-    private func title(_ session: ClaudeSession) -> String {
-        let t = session.tab.displayTitle
-        return t.hasSuffix(" (claude)") ? String(t.dropLast(9)) : t
+    static func ago(_ date: Date) -> String {
+        let s = -date.timeIntervalSinceNow
+        if s < 60 { return "just now" }
+        if s < 3600 { return "\(Int(s / 60)) min ago" }
+        if s < 86400 { return "\(Int(s / 3600)) h ago" }
+        let d = Int(s / 86400)
+        return d == 1 ? "yesterday" : "\(d) days ago"
     }
 
     /// The session's screen as a big terminal, newest lines at the bottom. Click opens the tab.
     private func preview(_ session: ClaudeSession) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Text(title(session))
-                    .font(.system(size: 14, weight: .semibold))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                ClaudeStatusPill(state: session.state)
-                Spacer(minLength: 8)
-                Text(statusLine(session))
-                    .font(.system(size: 12))
-                    .foregroundStyle(session.state.color)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                if let text = state.renaming {
+                    HStack(spacing: 0) {
+                        Text(text).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                        Rectangle().fill(Palette.activeDot).frame(width: 2, height: 17)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(.white))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Palette.activeDot, lineWidth: 1.5))
+                    Text("↵ save · esc cancel").font(.system(size: 12)).foregroundStyle(Palette.tertiary)
+                } else {
+                    Text(session.name)
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "pencil")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Palette.secondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                        .onTapGesture { state.renaming = session.name }
+                        .help("Rename (⌘R)")
+                    accountBadge(session.account)
+                    if let s = session.state { ClaudeStatusPill(state: s) }
+                    Spacer(minLength: 8)
+                    Text(statusLine(session))
+                        .font(.system(size: 12))
+                        .foregroundStyle(session.state?.color ?? Palette.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
-            .frame(height: 22)
+            .frame(height: 26)
+            HStack(spacing: 6) {
+                if let cwd = session.cwd {
+                    Text(cwd.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                if let message = state.message {
+                    Spacer(minLength: 8)
+                    Text(message).foregroundStyle(Palette.activeDot).lineLimit(1)
+                } else {
+                    Spacer(minLength: 8)
+                    Text(session.isOpen ? "↵ open the tab" : "↵ resume in a new iTerm2 tab")
+                        .foregroundStyle(Palette.tertiary)
+                }
+            }
+            .font(.system(size: 11.5))
+            .foregroundStyle(Palette.secondary)
             // An overlay doesn't size its parent: lines that don't fit are cut off at the top.
             Color(rgb: 0x1C1F24)
                 .overlay(alignment: .bottomLeading) {
                     VStack(alignment: .leading, spacing: 1) {
                         ForEach(Array(session.preview.suffix(80).enumerated()), id: \.offset) { _, line in
-                            Text(line)
+                            Text(line.isEmpty ? " " : line)
                                 .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(Color(rgb: 0xD8DEE6))
+                                .foregroundStyle(line.hasPrefix("❯") ? Color(rgb: 0x9CC4FF) : Color(rgb: 0xD8DEE6))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
@@ -234,17 +452,18 @@ struct ClaudeBoardView: View {
                     .padding(12)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(Rectangle())
+                .onTapGesture { state.onFocus(session) }
         }
         .frame(maxWidth: .infinity, minHeight: m.previewHeight, maxHeight: .infinity)
-        .contentShape(Rectangle())
-        .onTapGesture { state.onFocus(session) }
     }
 
     private var footer: some View {
         HStack(spacing: 4) {
             ClaudeLegend()
                 .padding(.trailing, 14)
-            Text(["hover to preview", "1–0 switch", "↑↓ select", "↵ open", "esc close"].joined(separator: "  ·  "))
+            Text(["type to search", "⇥ account", "1–0 switch", "↑↓ select", "↵ open", "⌘R rename",
+                  "⌘C copy command", "esc close"].joined(separator: "  ·  "))
                 .lineLimit(1)
             Spacer(minLength: 0)
         }
@@ -256,7 +475,8 @@ struct ClaudeBoardView: View {
     }
 }
 
-/// ⌥⌘E: the Claude sessions board. Refreshes while open so the status stays live.
+/// ⌥⌘E: the Claude sessions board. The open ones refresh while it's on screen so their status
+/// stays live; saved ones are read once when it opens.
 final class ClaudeBoardController {
     private let panel = DockPanel()
     private let state = ClaudeBoardState()
@@ -268,7 +488,8 @@ final class ClaudeBoardController {
     init() {
         panel.contentView = NSHostingView(rootView: Presented(panel.presence) { ClaudeBoardView(state: state) })
         panel.onKey = { [weak self] event in self?.handleKey(event) ?? false }
-        state.onFocus = { [weak self] session in self?.focus(session) }
+        state.onFocus = { [weak self] session in self?.open(session) }
+        Task.detached(priority: .background) { _ = ClaudeStore.recent() }    // warm the cache
     }
 
     func toggle() { isVisible ? hide() : show() }
@@ -276,15 +497,23 @@ final class ClaudeBoardController {
     func hide() {
         refresh?.invalidate()
         refresh = nil
+        state.renaming = nil
         panel.dismiss()
     }
 
     func show() {
         state.border = Config.current.popupBorder
+        state.accounts = ClaudeAccount.all
         state.selected = nil
+        state.query = ""
+        state.renaming = nil
+        state.message = nil
         state.loaded = false
         Task { @MainActor in
-            state.setSessions(await Tabs.fetchClaudeSessions())
+            // The last list right away, then a fresh one (only changed files are read again).
+            let saved = Task.detached { ClaudeStore.recent() }
+            state.setSaved(ClaudeStore.last)
+            state.setOpen(await Self.fetchOpen())
             state.loaded = true
             let size = panelSize()
             panel.present(size: size, anchorY: size.height / 2)
@@ -293,16 +522,27 @@ final class ClaudeBoardController {
             refresh = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
                 Task { @MainActor in await self?.reload() }
             }
+            let fresh = await saved.value
+            guard panel.isVisible else { return }
+            let before = state.sessions.count
+            state.setSaved(fresh)
+            if state.sessions.count != before { panel.resize(to: panelSize()) }
         }
+    }
+
+    /// Claude in iTerm2 tabs, each with its account and session from the claude process on the tab's tty.
+    private static func fetchOpen() async -> [ClaudeSession] {
+        let byTTY = await Task.detached { ClaudeStore.liveByTTY() }.value
+        var sessions = await Tabs.fetchClaudeSessions(claudeTTYs: Set(byTTY.keys))
+        for i in sessions.indices { sessions[i].live = byTTY[sessions[i].tty] }
+        return sessions
     }
 
     @MainActor private func reload() async {
         guard panel.isVisible else { return }
-        let sessions = await Tabs.fetchClaudeSessions()
+        let sessions = await Self.fetchOpen()
         guard panel.isVisible else { return }
-        let resize = sessions.count != state.sessions.count
-        state.setSessions(sessions)
-        if resize { panel.resize(to: panelSize()) }
+        state.setOpen(sessions)
     }
 
     private func panelSize() -> NSSize {
@@ -332,23 +572,108 @@ final class ClaudeBoardController {
         }
     }
 
-    private func focus(_ session: ClaudeSession) {
+    /// An open session: its tab. A saved one: its tab if it's open after all, else resumed in a new tab.
+    private func open(_ session: ClaudeSession) {
+        guard state.renaming == nil else { return }
         hide()
-        Tabs.select(session.tab)
+        if let tab = session.tab { Tabs.select(tab); return }
+        guard let saved = session.saved else { return }
+        Task {
+            let open = await Self.fetchOpen().first { $0.sessionId == saved.id }
+            if let tab = open?.tab { Tabs.select(tab); return }
+            await Tabs.openITermTab(running: saved.account.resumeCommand(id: saved.id, cwd: saved.cwd))
+        }
+    }
+
+    /// A saved session gets its name written into its file, as /rename does. An open one gets
+    /// "/rename <name>" typed into its tab (a running claude rewrites the name after every turn),
+    /// but only while it waits with an empty input box, so nothing of yours gets mixed in.
+    private func commitRename() {
+        guard let text = state.renaming?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let session = state.current else { state.renaming = nil; return }
+        state.renaming = nil
+        guard !text.isEmpty, text != session.name else { return }
+        if let tab = session.tab {
+            guard session.state == .waiting, session.live?.idle ?? true, session.inputIsEmpty else {
+                state.flash("Rename it when Claude waits and its input box is empty")
+                return
+            }
+            Task { @MainActor in
+                await Tabs.writeText("/rename " + text.replacingOccurrences(of: "\n", with: " "), to: tab)
+                state.flash("Renamed")
+                try? await Task.sleep(for: .milliseconds(800))
+                await reload()
+            }
+        } else if let saved = session.saved {
+            if ClaudeStore.rename(saved, to: text) {
+                state.updateSaved(saved.id, title: text)
+                state.flash("Renamed")
+            } else {
+                state.flash("Couldn't save the name")
+            }
+        }
+    }
+
+    private func copyCommand() {
+        guard let s = state.current else { return }
+        let text: String
+        if let saved = s.saved { text = saved.account.resumeCommand(id: saved.id, cwd: saved.cwd) }
+        else if let id = s.sessionId { text = id }
+        else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        state.flash(s.saved != nil ? "Resume command copied" : "Session id copied")
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
-        guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty else { return false }
+        let mods = event.modifierFlags.intersection([.command, .option, .control])
+        if state.renaming != nil { return handleRenameKey(event, mods) }
+        if mods == .command {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "r": if let s = state.current { state.renaming = s.name }
+            case "c": copyCommand()
+            default: return false
+            }
+            return true
+        }
+        guard mods.isEmpty else { return false }
         switch Int(event.keyCode) {
-        case 53: hide()                                        // Esc
-        case 123, 126, 33: state.move(-1)                      // ←, ↑, [
-        case 124, 125, 48, 30: state.move(1)                   // →, ↓, Tab, ]
+        case 53:                                               // Esc
+            if state.query.isEmpty { hide() } else { state.query = "" }
+        case 48: state.cycleFilter(event.modifierFlags.contains(.shift) ? -1 : 1)   // Tab
+        case 51: if !state.query.isEmpty { state.query.removeLast() }            // Delete
+        case 123, 126: state.move(-1)                          // ←, ↑
+        case 124, 125: state.move(1)                           // →, ↓
         case 36, 76:                                           // Return, Enter
-            if let s = state.current { focus(s) }
+            if let s = state.current { open(s) }
         case let code where numberRowKeys[code] != nil:        // 1…9, 0
             let i = numberRowKeys[code]!
-            if state.sessions.indices.contains(i) { focus(state.sessions[i]) }
-        default: return false
+            if state.sessions.indices.contains(i) { open(state.sessions[i]) }
+        default:
+            guard let c = event.characters, c.count == 1, let u = c.unicodeScalars.first,
+                  CharacterSet.alphanumerics.union(.punctuationCharacters).union(.whitespaces).contains(u) else { return false }
+            if c == " " && state.query.isEmpty { return true }
+            state.query += c
+        }
+        return true
+    }
+
+    private func handleRenameKey(_ event: NSEvent, _ mods: NSEvent.ModifierFlags) -> Bool {
+        if mods == .command {
+            if event.charactersIgnoringModifiers?.lowercased() == "v",
+               let s = NSPasteboard.general.string(forType: .string) {
+                state.renaming? += s.replacingOccurrences(of: "\n", with: " ")
+            }
+            return true
+        }
+        switch Int(event.keyCode) {
+        case 53: state.renaming = nil                          // Esc
+        case 36, 76: commitRename()                            // Return
+        case 51: if state.renaming?.isEmpty == false { state.renaming?.removeLast() }
+        default:
+            guard mods.isEmpty || mods == .option, let c = event.characters, !c.isEmpty,
+                  c.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) && $0.value < 0xF700 }) else { return true }
+            state.renaming? += c
         }
         return true
     }

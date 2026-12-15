@@ -122,40 +122,49 @@ enum Tabs {
 
     /// iTerm2 tabs running Claude Code, with the text on their screen (works for
     /// background tabs too). Only tabs whose title starts with Claude's status glyph.
-    static func fetchClaudeSessions() async -> [ClaudeSession] {
+    /// iTerm2 tabs running Claude Code: a claude process on the tab's tty (`claudeTTYs`, "ttys003"),
+    /// or, for terminals Nav can't see the processes of, Claude's status sign in front of the title.
+    static func fetchClaudeSessions(claudeTTYs: Set<String> = []) async -> [ClaudeSession] {
         guard let instance = userInstance(of: .iTerm), automationAllowed(.iTerm) else { return [] }
         let script = """
-        tell application id "\(TabApp.iTerm.bundleID)"
-            set us to character id 31
-            set rs to character id 30
-            set out to ""
-            repeat with w in windows
-                set cur to unique id of current session of current tab of w
-                set i to 0
-                repeat with t in tabs of w
-                    set i to i + 1
-                    set s to current session of t
-                    set n to name of s
-                    if n is not "" then
-                        set c to id of character 1 of n
-                        if c is 10035 or (c ≥ 9680 and c ≤ 9683) or (c ≥ 10240 and c ≤ 10495) then
-                            set out to out & (id of w) & us & i & us & ((unique id of s) is cur) & us & n & us & (contents of s) & rs
+        on run argv
+            set ttys to item 1 of argv
+            tell application id "\(TabApp.iTerm.bundleID)"
+                set us to character id 31
+                set rs to character id 30
+                set out to ""
+                repeat with w in windows
+                    set cur to unique id of current session of current tab of w
+                    set i to 0
+                    repeat with t in tabs of w
+                        set i to i + 1
+                        set s to current session of t
+                        set n to name of s
+                        set tt to tty of s
+                        set hit to ttys contains ("|" & tt & "|")
+                        if not hit and n is not "" then
+                            set c to id of character 1 of n
+                            set hit to c is 10035 or (c ≥ 9680 and c ≤ 9683) or (c ≥ 10240 and c ≤ 10495)
                         end if
-                    end if
+                        if hit then
+                            set out to out & (id of w) & us & i & us & ((unique id of s) is cur) & us & n & us & tt & us & (contents of s) & rs
+                        end if
+                    end repeat
                 end repeat
-            end repeat
-            return out
-        end tell
+                return out
+            end tell
+        end run
         """
+        let ttys = "|" + claudeTTYs.map { "/dev/" + $0 }.joined(separator: "|") + "|"
         let pid = instance.processIdentifier
-        return await osascript(script, timeout: 2).split(separator: "\u{1E}").compactMap { record in
-            let f = record.split(separator: "\u{1F}", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
-            guard f.count == 5, let wid = Int(f[0].trimmingCharacters(in: .whitespacesAndNewlines)),
+        return await osascript(script, args: [ttys], timeout: 2).split(separator: "\u{1E}").compactMap { record in
+            let f = record.split(separator: "\u{1F}", maxSplits: 5, omittingEmptySubsequences: false).map(String.init)
+            guard f.count == 6, let wid = Int(f[0].trimmingCharacters(in: .whitespacesAndNewlines)),
                   let index = Int(f[1]) else { return nil }
             var tab = TabInfo(app: .iTerm, pid: pid, scriptWindowID: wid, index: index, title: f[3],
                               url: nil, isCurrent: f[2] == "true")
-            tab.screenTail = String(f[4].suffix(1500))
-            return tab.claude == nil ? nil : ClaudeSession(tab: tab, screen: f[4])
+            tab.screenTail = String(f[5].suffix(1500))
+            return ClaudeSession(tab: tab, screen: f[5], tty: (f[4] as NSString).lastPathComponent)
         }
     }
 
@@ -368,14 +377,45 @@ enum Tabs {
         return status == noErr
     }
 
+    /// Types `text` and Return into an iTerm2 tab. User text goes in as argv, never into the script.
+    static func writeText(_ text: String, to tab: TabInfo) async {
+        await osascript("""
+        on run argv
+            tell application id "\(TabApp.iTerm.bundleID)"
+                tell current session of tab \(tab.index) of (first window whose id is \(tab.scriptWindowID))
+                    write text (item 1 of argv)
+                end tell
+            end tell
+        end run
+        """, args: [text])
+    }
+
+    /// Runs a shell command in a new tab of iTerm2's front window (a new window if there is none).
+    static func openITermTab(running command: String) async {
+        await osascript("""
+        on run argv
+            tell application id "\(TabApp.iTerm.bundleID)"
+                activate
+                if (count of windows) is 0 then
+                    set w to (create window with default profile)
+                else
+                    set w to current window
+                    tell w to create tab with default profile
+                end if
+                tell current session of w to write text (item 1 of argv)
+            end tell
+        end run
+        """, args: [command])
+    }
+
     /// Runs AppleScript out of process so a slow/blocked app never stalls the UI.
     @discardableResult
-    private static func osascript(_ source: String, timeout: TimeInterval? = nil) async -> String {
+    private static func osascript(_ source: String, args: [String] = [], timeout: TimeInterval? = nil) async -> String {
         await withCheckedContinuation { cont in
             let task = Process()
             let out = Pipe()
             task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            task.arguments = ["-e", source]
+            task.arguments = ["-e", source] + args
             task.standardOutput = out
             task.standardError = FileHandle.nullDevice
             do { try task.run() } catch { cont.resume(returning: ""); return }

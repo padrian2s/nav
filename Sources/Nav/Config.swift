@@ -47,6 +47,23 @@ struct Config: Codable {
     var remoteApps: [String] = []
     /// Prompt composer over iTerm2 (AI rewriting of prompts for Claude Code).
     var composer = ComposerConfig()
+    /// Claude Code accounts by config folder (".claude", ".claude-work"): the name shown in the
+    /// Claude sessions board and the command that reopens a saved session ("" = the default).
+    var claudeAccounts: [String: ClaudeAccountConfig] = [:]
+
+    struct ClaudeAccountConfig: Codable, Equatable {
+        var label = ""
+        /// {id} session id, {cwd} its folder, {dir} the config folder; run in a new iTerm2 tab.
+        var resume = ""
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+            resume = try c.decodeIfPresent(String.self, forKey: .resume) ?? ""
+        }
+    }
 
     static let builtInRemoteApps: Set<String> = [
         "com.apple.ScreenSharing",                  // Screen Sharing
@@ -232,6 +249,7 @@ struct Config: Codable {
         passShortcutsToRemoteApps = try c.decodeIfPresent(Bool.self, forKey: .passShortcutsToRemoteApps) ?? true
         remoteApps = try c.decodeIfPresent([String].self, forKey: .remoteApps) ?? []
         composer = try c.decodeIfPresent(ComposerConfig.self, forKey: .composer) ?? ComposerConfig()
+        claudeAccounts = try c.decodeIfPresent([String: ClaudeAccountConfig].self, forKey: .claudeAccounts) ?? [:]
     }
 
     static let url = FileManager.default.homeDirectoryForCurrentUser
