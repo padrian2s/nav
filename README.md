@@ -70,6 +70,30 @@ Settings in `config.json` (the key stays on your Mac; `""` falls back to `$DEEPS
 }
 ```
 
+## iTerm2 tab lines for Claude Code
+
+iTerm2 3.7.10 can show several lines in each tab. Two scripts put Claude Code's usage and project there:
+
+```
+Fix the login redirect (claude)
+ctx 21% · 5h 9% (2h13m) · 7d 47% (3d4h)
+~/personal/nav  2.1.347 idle
+```
+
+Line 2 is the context window and the 5-hour / 7-day plan usage (with the time left until each resets); line 3 is the project folder in bold, then the job and its status.
+
+1. Copy `scripts/iterm-tab-vars.sh` somewhere (e.g. `~/.claude/iterm-tab-vars.sh`) and call it from your statusline script, right after it reads its input:
+   ```sh
+   input=$(cat)
+   ( printf '%s' "$input" | CC_FROM=$PPID bash ~/.claude/iterm-tab-vars.sh ) >/dev/null 2>&1 &
+   ```
+   It sends `user.ccLine`, `user.ccPath`, `user.ccCtx`, `user.cc5h`, `user.cc7d` and `user.ccModel` to the tab, and only when a value changed. Do the same in every account's statusline (`~/.claude`, `~/.claude-work`, …).
+2. Set up the profile's tab lines (needs Settings → General → Magic → Enable Python API):
+   ```sh
+   uvx --from iterm2 python scripts/iterm-tab-lines.py            # the "Default" profile
+   uvx --from iterm2 python scripts/iterm-tab-lines.py "Work"     # another profile
+   ```
+
 ## Customize
 
 Settings has a sidebar with five panes (General, Windows view, Dock, Shortcuts, Popup border), follows the system Light / Dark look, and opens on the pane you used last.
