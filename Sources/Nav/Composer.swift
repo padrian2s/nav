@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 // ↵ send · ⇧↵ newline · ⌘I enhance (composer.enhanceShortcut) · ⌥↵ enhance + send · ⌘↵ send without Enter
 // ⌘V pastes images too: "[Image #n]" in the text, a thumbnail below it; sent to Claude Code as attachments.
 // ⌘K with a selection: say how to change just that part, the AI rewrites it.
+// ⌘P prompts: every prompt written before (Claude Code history of every account, and what was sent from here), searched by keywords.
 // ↑/↓ history: the Claude Code session's prompts in this tab, else what was sent from here (per tab) · ⌘W or × hides (so does ⌘⇧Space); esc does nothing here. Movable by its header and resizable; size and position are remembered across launches.
 
 private let iTermBundleID = TabApp.iTerm.bundleID
@@ -475,6 +476,7 @@ final class ComposerTextView: NSTextView {
     var onEnhance: ((Bool) -> Void)?      // Bool = send after enhancing
     var onHistory: ((Int) -> Void)?       // -1 older, +1 newer
     var onClose: (() -> Void)?
+    var onLibrary: (() -> Void)?
     var onEditSelection: (() -> Void)?
     var onPasteImages: ((NSPasteboard) -> Bool)?   // true = the pasteboard held images and they were inserted
     var onOption: ((EnhanceKey) -> Void)?
@@ -559,6 +561,10 @@ final class ComposerTextView: NSTextView {
            event.modifierFlags.intersection([.control, .option, .shift, .command]) == .command {
             onClose?(); return true
         }
+        if Int(event.keyCode) == kVK_ANSI_P,
+           event.modifierFlags.intersection([.control, .option, .shift, .command]) == .command {
+            onLibrary?(); return true
+        }
         return super.performKeyEquivalent(with: event)
     }
 
@@ -594,6 +600,13 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     let hint = NSTextField(labelWithString: "")
     let placeholder = NSTextField(labelWithString: "Describe what you want… \(Composer.enhanceShortcut.label) to enhance with AI")
     let enhanceButton = NSButton(title: "✦ Enhance", target: nil, action: nil)
+    let libraryButton = NSButton(title: "☰ Prompts", target: nil, action: nil)
+    lazy var library: PromptLibraryController = {
+        let c = PromptLibraryController()
+        c.onUse = { [weak self] text in self?.usePrompt(text) }
+        c.onClose = { [weak self] in self?.refocus() }
+        return c
+    }()
     let spinner = NSProgressIndicator()
     let closeButton = NSButton()
     /// ⌘K: a field over the text that says how to change the selection.
@@ -633,8 +646,8 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     }
     static var isGeneral = false
     static var defaultHint: String {
-        isGeneral ? "↵ insert   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+insert   ⌘K edit selection   ⌘W close"
-                  : "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘K edit selection   ⌘W close"
+        isGeneral ? "↵ insert   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+insert   ⌘K edit selection   ⌘P prompts   ⌘W close"
+                  : "↵ send   ⇧↵ newline   \(enhanceShortcut.label) enhance   ⌥↵ enhance+send   ⌘K edit selection   ⌘P prompts   ⌘W close"
     }
     let pad: CGFloat = 14
     /// Two rows: title, Enhance, target, hints, close; then kind, size, area.
@@ -703,6 +716,15 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         enhanceButton.frame.origin = NSPoint(x: title.frame.maxX + 8, y: b.height - row1 + 5)
         enhanceButton.autoresizingMask = [.minYMargin]
         fx.addSubview(enhanceButton)
+
+        libraryButton.bezelStyle = .inline
+        libraryButton.controlSize = .small
+        libraryButton.toolTip = "Prompts written before, searched by keywords (⌘P)"
+        libraryButton.target = self
+        libraryButton.action = #selector(libraryClicked)
+        libraryButton.refusesFirstResponder = true
+        libraryButton.autoresizingMask = [.minYMargin]
+        fx.addSubview(libraryButton)
 
         var x = pad
         for (control, options, action) in [(presetControl, Enhancer.presets, #selector(presetChanged)),
@@ -789,6 +811,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         textView.onEnhance = { [weak self] send in self?.enhance(thenSend: send) }
         textView.onHistory = { [weak self] d in self?.navigateHistory(d) }
         textView.onClose = { [weak self] in self?.hide() }
+        textView.onLibrary = { [weak self] in self?.toggleLibrary() }
         textView.onEditSelection = { [weak self] in self?.toggleEditBar() }
         textView.onPasteImages = { [weak self] pb in self?.pasteImages(from: pb) ?? false }
         textView.onOption = { [weak self] key in self?.pick(key) }
@@ -990,6 +1013,11 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
             .font: NSFont.systemFont(ofSize: 10.5 * scale, weight: .semibold), .foregroundColor: NSColor.labelColor])
         enhanceButton.sizeToFit()
         centered(enhanceButton, x: title.frame.maxX + 8 * scale, rowTop: 0, rowHeight: row1)
+        libraryButton.controlSize = enhanceButton.controlSize
+        libraryButton.attributedTitle = NSAttributedString(string: libraryButton.title, attributes: [
+            .font: NSFont.systemFont(ofSize: 10.5 * scale, weight: .semibold), .foregroundColor: NSColor.labelColor])
+        libraryButton.sizeToFit()
+        centered(libraryButton, x: enhanceButton.frame.maxX + 6 * scale, rowTop: 0, rowHeight: row1)
 
         let icon = 16 * scale
         closeButton.imageScaling = .scaleProportionallyUpOrDown
@@ -1168,7 +1196,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         let lh = ceil(13 * scale + 2)
         let y = b.height - row1 + (row1 - lh) / 2
         target.sizeToFit()
-        let x0 = enhanceButton.frame.maxX + 10 * scale
+        let x0 = libraryButton.frame.maxX + 10 * scale
         let right = spinner.frame.minX - 6
         let avail = right - x0
         let tw = min(target.frame.width, max(avail * 0.45, 80))
@@ -1216,6 +1244,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         followTimer?.invalidate(); followTimer = nil
         sessionTimer?.invalidate(); sessionTimer = nil
         panel.orderOut(nil)
+        if library.isVisible { library.hide() }
         if general != nil { leaveGeneral() }
     }
 
@@ -1278,6 +1307,7 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
             let parts: [ComposerImages.Part] = ComposerImages.numbers(in: text).isEmpty ? [.text(text)] : ComposerImages.parts(text)
             if state.history.last != text { state.history.append(text) }
             state.historyIndex = state.history.count
+            PromptStore.record(text, place: g.name)
             state.draft = ""
             setText("")
             dismissQuietly()
@@ -1297,6 +1327,10 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
         }
         if state.history.last != text { state.history.append(text) }
         state.historyIndex = state.history.count
+        // Claude Code keeps its own history; that's read too, so only other tabs are logged here.
+        if !(session.map { $0.name.hasSuffix("(claude)") || ClaudeState(title: $0.name) != nil } ?? false) {
+            PromptStore.record(text, place: session?.path ?? "iTerm2")
+        }
         navigating = false
         hint.stringValue = Self.defaultHint
         state.draft = ""
@@ -1306,6 +1340,28 @@ final class Composer: NSObject, NSTextViewDelegate, NSWindowDelegate {
     @objc private func closeClicked() { hide() }
 
     @objc private func enhanceClicked() { enhance(thenSend: false) }
+
+    @objc private func libraryClicked() { toggleLibrary() }
+
+    func toggleLibrary() { library.toggle(over: panel.frame) }
+
+    /// A prompt picked in the library: into the text, ⌘Z brings back what was there.
+    func usePrompt(_ text: String) {
+        if !isVisible { show() }
+        navigating = false
+        replaceUndoably(with: text)
+        hint.stringValue = "✦ From your prompts   ⌘Z undo"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            if self?.hint.stringValue.hasPrefix("✦ From") == true { self?.hint.stringValue = Self.defaultHint }
+        }
+        refocus()
+    }
+
+    private func refocus() {
+        guard isVisible else { return }
+        panel.makeKey()
+        panel.makeFirstResponder(textView)
+    }
 
     private func enhance(thenSend: Bool) {
         let text = textView.string

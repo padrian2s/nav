@@ -49,6 +49,7 @@ Permissions (only the first time):
 | **⌥↵** | Rewrite and send |
 | **⌘↵** | Send without pressing Enter |
 | **↑ ↓** | History (on the first / last line) |
+| **⌘P** | Your prompts: every prompt you wrote before, searchable by keywords (see below). Also the ☰ Prompts button. |
 | **Esc** | Close |
 
 - The header shows where the text goes (`→ tab name · ~/path`), updated live as you switch tabs. Each tab keeps its own draft and history while Nav runs; switching tabs swaps them. A rewrite that finishes after you switched lands in its own tab's draft.
@@ -56,6 +57,8 @@ Permissions (only the first time):
 - Resize it from any edge: its size and place over the iTerm2 window are remembered.
 - Multi-line text is sent as one bracketed paste, so Claude Code gets one prompt instead of submitting at the first line.
 - Needs **Automation → iTerm2** (asked the first time).
+
+**Prompts (⌘P)** lists every prompt you wrote before, newest first: the Claude Code history of every account (`~/.claude`, `~/.claude-*`), pastes included, and what the composer sent to other tabs and apps (kept in `~/Library/Application Support/Nav/prompts.jsonl`). The same prompt written again shows once, with how many times you used it. Type keywords to search: a prompt matches when it has all of them, in the text or the project folder, ignoring case and accents, and they're highlighted. The selected prompt is shown in full beside the list, with its project, date and word count. **↵** or a double-click puts it into the composer (⌘Z brings back what was there), **⌘C** copies it, **⌘1…⌘4** pick the period (today, 7 days, 30 days, all), **⇥** the source (an account or Nav), **Esc** clears the search, then closes.
 
 Settings in `config.json` (the key stays on your Mac; `""` falls back to `$DEEPSEEK_API_KEY`):
 
